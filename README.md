@@ -25,7 +25,7 @@ under the folder given by `cdb --db <folder> <command>`.
 |---|---|
 | Create table | `cdb table_banao <table> <col:type[:pk][:notnull][:fk=tbl.col]> ...` |
 | Insert | `cdb insert_karo <table> <value> ...` |
-| Select | `cdb dikhao <table> [columns a,b] [where ...] [order by <col> [asc\|desc]] [limit n]` |
+| Select | `cdb dikhao <table> [join ...] [columns a,b] [where ...] [order by <col> [asc\|desc]] [limit n]` |
 | Update | `cdb update_karo <table> change <col>=<value> [where ...]` |
 | Delete | `cdb delete_karo <table> [where ...]` |
 | Describe | `cdb describe_kro <table>` |
@@ -52,6 +52,18 @@ makes your shell write to a file.
 
 `cdb shell` runs the same commands without the `cdb` prefix, and symbols need no
 quoting there.
+
+### Joins
+
+```bash
+cdb dikhao orders join users columns item,name
+cdb dikhao users left join orders on users.id = orders.user_id where item = ""
+```
+
+`join` uses the foreign key between the tables; give `on <col> = <col>` when
+there is none, or more than one. `left join` keeps rows with no match, showing
+empty values. Columns are named `table.column`; the short name works when only
+one table has it. A table can appear only once, so self-joins are not supported.
 
 ### Transactions
 
