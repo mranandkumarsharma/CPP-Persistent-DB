@@ -1,44 +1,73 @@
 # CDB — Persistent Database in C++
 
-A simple persistent database implemented in C++ with basic CRUD operations, schema management, and simple query support including optional WHERE clauses with `=` and `like` operators.
----
----
+A small persistent database driven from the command line, with typed columns,
+primary/foreign keys and `=` / `like` filtering.
 
-## Build Instructions
+## Build
 
-You need **CMake** and **MinGW** (or compatible GCC) installed.
+Needs CMake 3.14+ and a C++17 compiler (GCC 9+, Clang 9+ or MSVC 2019+).
 
 ```bash
-cmake .. -G "MinGW Makefiles"
-mingw32-make
+cmake -S . -B build
+cmake --build build
+ctest --test-dir build --output-on-failure   # needs Python 3
 ```
 
-General Usage
-Run the executable from the command line with commands and arguments:
+The executable is `build/cdb` (`build\Debug\cdb.exe` with MSVC). With MinGW,
+add `-G "MinGW Makefiles"` to the first command.
+
+## Usage
+
+The database lives in `data/` and `metadata/` under the **current directory**.
+
+| Command | Syntax |
+|---|---|
+| Create table | `cdb table_banao <table> <col:type[:pk][:notnull][:fk=tbl.col]> ...` |
+| Insert | `cdb insert_karo <table> <value> ...` |
+| Select | `cdb dikhao <table> [columns a,b] [where ...] [order by <col> [asc\|desc]] [limit n]` |
+| Update | `cdb update_karo <table> change <col>=<value> [where ...]` |
+| Delete | `cdb delete_karo <table> [where ...]` |
+| Describe | `cdb describe_kro <table>` |
+| Drop | `cdb drop_kro_table <table>` |
+| List tables | `cdb list_tables` |
+| Interactive shell | `cdb shell` |
+
 ```bash
-cdb <command> <arguments...>
-```
-1. Create Table(table_banao)
-Create a new table with specified columns and data types.
-```bash
-cdb table_banao <table_name> <col1:type1> <col2:type2> ...
-```
-Example:
-```bash
-cdb table_banao users id:int name:string age:int
-```
-2. Insert Data(insert_karo)
-Insert a new row into a table.
-```bash
-cdb insert_karo <table_name> <value1> <value2> ...
-```
-Values should be in the same order as the columns defined in the schema.
-Example:
-```bash
+cdb table_banao users id:int:pk name:string:notnull age:int
 cdb insert_karo users 1 Alice 23
+cdb table_banao orders id:int:pk user_id:int:fk=users.id
+cdb insert_karo orders 10 1
+cdb dikhao users where name like Ali
+cdb update_karo users change age=24 where id = 1
+cdb dikhao users columns name,age where age gt 18 and name like A order by age desc limit 5
 ```
-3. Retrieve Data (dikhao)
-Display rows from a table optionally filtered by a WHERE clause.
-```bash
-cdb dikhao <table_name> [where <column> (=|like) <value>]
-```
+
+A `where` clause is `<col> <op> <value>`, joined with `and` / `or` (`and` binds
+tighter; no parentheses). Operators: `=` `!=` `<` `<=` `>` `>=` `like`. On the
+command line use `ne` `lt` `lte` `gt` `gte`, or quote the symbol: an unquoted `>`
+makes your shell write to a file.
+
+`cdb shell` runs the same commands without the `cdb` prefix, and symbols need no
+quoting there.
+
+## Rules
+
+- Types are `int` (64-bit), `float` and `string`.
+- Table and column names use letters, digits and `_`, and do not start with a digit.
+- `like` is a case-sensitive substring match.
+- An empty value (`""`) means "no value"; `pk` and `notnull` columns reject it.
+- A table can have one primary key column. Foreign keys restrict: a referenced
+  row or table cannot be removed or changed while something points to it.
+- Values cannot contain line breaks.
+- Deleting every row or dropping a table asks you to type `yes`.
+- Exit code: `0` success, `1` failure, `2` wrong usage.
+
+## Storage
+
+`metadata/catalog.meta` holds table definitions and `data/<table>.dat` holds
+rows as CSV. Writes go to a temporary file and are renamed into place, and
+writers take a lock, so concurrent commands do not lose each other's changes.
+Changes spanning several files are not transactional.
+
+Bundles [nlohmann/json](https://github.com/nlohmann/json) (MIT), used to read
+tables created by early versions.

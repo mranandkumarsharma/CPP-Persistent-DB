@@ -1,7 +1,7 @@
 #pragma once
-#include <iostream>
 
 class CommandHandler {
 public:
-    void execute(int argc, char** argv);
+    // Returns the process exit code: 0 success, 1 failure, 2 usage error.
+    int execute(int argc, char** argv);
 };
