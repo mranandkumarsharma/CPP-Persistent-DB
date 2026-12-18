@@ -73,6 +73,7 @@ checked first, and either all are added or none. Export will not overwrite a fil
 - A table can have one primary key column. Foreign keys restrict: a referenced
   row or table cannot be removed or changed while something points to it.
 - Values cannot contain line breaks.
+- Text is UTF-8. On Windows this needs an MSVC build and Windows 10 1903 or later.
 - Deleting every row or dropping a table asks you to type `yes`.
 - Exit code: `0` success, `1` failure, `2` wrong usage.
 

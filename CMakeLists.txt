@@ -21,6 +21,8 @@ target_include_directories(cdb PRIVATE include)
 target_compile_definitions(cdb PRIVATE CDB_VERSION="${PROJECT_VERSION}")
 
 if(MSVC)
+    # Makes arguments and file names UTF-8 (Windows 10 1903 and later).
+    target_sources(cdb PRIVATE windows/utf8.manifest)
     target_compile_options(cdb PRIVATE /W4 /utf-8 $<$<BOOL:${CDB_WERROR}>:/WX>)
     target_compile_definitions(cdb PRIVATE _CRT_SECURE_NO_WARNINGS)
 else()
