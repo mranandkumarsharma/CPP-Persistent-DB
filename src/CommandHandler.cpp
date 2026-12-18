@@ -9,7 +9,9 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -37,7 +39,7 @@ const char* const kHelp =
     "Usage: cdb [--db <folder>] <command> [args...]\n"
     "  table_banao <table> <col:type[:pk][:notnull][:fk=tbl.col]> ...\n"
     "  insert_karo <table> <value> ...\n"
-    "  dikhao <table> [columns a,b] [where ...] [order by <col> [asc|desc]] [limit <n>]\n"
+    "  dikhao <table> [[left] join <table> [on <col> = <col>]] [columns a,b] [where ...] [order by <col> [asc|desc]] [limit <n>]\n"
     "  update_karo <table> change <col>=<value> [where ...]\n"
     "  delete_karo <table> [where ...]\n"
     "  describe_kro <table>\n"
@@ -90,8 +92,28 @@ struct Filter {
     }
 };
 
+// Index of `name`, or -1. In a joined table the columns are called
+// "table.column", and the bare column name works if only one table has it.
+int findColumn(const TableDef& table, const std::string& name) {
+    int found = table.columnIndex(name);
+    if (found >= 0 || name.find('.') != std::string::npos) return found;
+    const std::string suffix = "." + name;
+    for (size_t i = 0; i < table.columns.size(); ++i) {
+        const std::string& full = table.columns[i].name;
+        if (full.size() <= suffix.size() ||
+            full.compare(full.size() - suffix.size(), suffix.size(), suffix) != 0) {
+            continue;
+        }
+        if (found >= 0) {
+            throw std::runtime_error("Ambiguous column: " + name + " (write it as table.column)");
+        }
+        found = static_cast<int>(i);
+    }
+    return found;
+}
+
 int requireColumn(const TableDef& table, const std::string& name) {
-    const int index = table.columnIndex(name);
+    const int index = findColumn(table, name);
     if (index < 0) throw std::runtime_error("Column not found: " + name);
     return index;
 }
@@ -448,11 +470,133 @@ size_t parseLimit(const std::string& text) {
     return std::stoul(text);
 }
 
-// dikhao <table> [columns a,b] [where ...] [order by col [asc|desc]] [limit n]
+// A table or join result together with its rows.
+struct Relation {
+    TableDef table;
+    std::vector<Row> rows;
+};
+
+Relation loadRelation(const TableDef& table, bool qualify) {
+    Relation relation{table, storage::readRows(table.name, table.columns.size())};
+    if (qualify) {
+        for (auto& col : relation.table.columns) col.name = table.name + "." + col.name;
+    }
+    return relation;
+}
+
+// The join columns implied by a foreign key, in either direction.
+std::pair<int, int> foreignKeyJoin(const Relation& left, const std::vector<TableDef>& joined,
+                                   const TableDef& right) {
+    std::vector<std::pair<int, int>> matches;
+    for (const auto& table : joined) {
+        for (const auto& col : table.columns) {
+            if (col.hasForeignKey && col.fkTable == right.name) {
+                matches.emplace_back(left.table.columnIndex(table.name + "." + col.name),
+                                     right.columnIndex(col.fkColumn));
+            }
+        }
+        for (size_t i = 0; i < right.columns.size(); ++i) {
+            const ColumnDef& col = right.columns[i];
+            if (col.hasForeignKey && col.fkTable == table.name) {
+                matches.emplace_back(left.table.columnIndex(table.name + "." + col.fkColumn),
+                                     static_cast<int>(i));
+            }
+        }
+    }
+    if (matches.size() != 1 || matches[0].first < 0 || matches[0].second < 0) {
+        throw std::runtime_error((matches.size() > 1 ? "Several foreign keys link to "
+                                                     : "No foreign key links to ") +
+                                 right.name + "; use: join " + right.name + " on <col> = <col>");
+    }
+    return matches[0];
+}
+
+// Hash join. With `keepUnmatched` (left join) the right-hand cells are empty.
+Relation join(const Relation& left, const Relation& right, int leftColumn, int rightColumn,
+              bool keepUnmatched) {
+    const DataType type = left.table.columns[leftColumn].type;
+    if (right.table.columns[rightColumn].type != type) {
+        throw std::runtime_error("Cannot join columns of different types: " +
+                                 left.table.columns[leftColumn].name + " and " +
+                                 right.table.columns[rightColumn].name);
+    }
+    std::unordered_map<std::string, std::vector<const Row*>> index;
+    for (const auto& row : right.rows) {
+        if (!row[rightColumn].empty()) index[canonical(type, row[rightColumn])].push_back(&row);
+    }
+
+    Relation result{left.table, {}};
+    result.table.columns.insert(result.table.columns.end(), right.table.columns.begin(),
+                                right.table.columns.end());
+    const Row none(right.table.columns.size());
+    for (const auto& row : left.rows) {
+        const auto found = row[leftColumn].empty()
+                               ? index.end()
+                               : index.find(canonical(type, row[leftColumn]));
+        const auto emit = [&](const Row& other) {
+            Row combined = row;
+            combined.insert(combined.end(), other.begin(), other.end());
+            result.rows.push_back(std::move(combined));
+        };
+        if (found != index.end()) {
+            for (const Row* other : found->second) emit(*other);
+        } else if (keepUnmatched) {
+            emit(none);
+        }
+    }
+    return result;
+}
+
+// Parses any number of `[left] join <table> [on <col> = <col>]` from args[next].
+Relation parseJoins(const Args& args, size_t& next, const Catalog& catalog, const TableDef& first) {
+    const auto joinAhead = [&] {
+        return next < args.size() &&
+               (args[next] == "join" ||
+                (args[next] == "left" && next + 1 < args.size() && args[next + 1] == "join"));
+    };
+    if (!joinAhead()) return loadRelation(first, false);
+
+    std::vector<TableDef> joined{first};
+    Relation result = loadRelation(first, true);
+    while (joinAhead()) {
+        const bool keepUnmatched = args[next] == "left";
+        next += keepUnmatched ? 2 : 1;
+        if (next >= args.size()) throw UsageError("join needs a table name");
+        const TableDef table = requireTable(catalog, args[next++]);
+        for (const auto& other : joined) {
+            if (other.name == table.name) {
+                throw std::runtime_error("A table can appear only once: " + table.name);
+            }
+        }
+        const Relation right = loadRelation(table, true);
+
+        std::pair<int, int> on;
+        if (next < args.size() && args[next] == "on") {
+            if (args.size() - next < 4 || args[next + 2] != "=") {
+                throw UsageError("Use: join <table> on <col> = <col>");
+            }
+            // The two columns may be written in either order.
+            std::string a = args[next + 1], b = args[next + 3];
+            if (findColumn(right.table, b) < 0) std::swap(a, b);
+            on = {requireColumn(result.table, a), requireColumn(right.table, b)};
+            next += 4;
+        } else {
+            on = foreignKeyJoin(result, joined, table);
+        }
+        result = join(result, right, on.first, on.second, keepUnmatched);
+        joined.push_back(table);
+    }
+    return result;
+}
+
+// dikhao <table> [[left] join <t> [on a = b]]... [columns a,b] [where ...]
+//        [order by col [asc|desc]] [limit n]
 void selectRows(const Args& args) {
     if (args.empty()) throw UsageError("dikhao needs a table name");
-    const TableDef table = requireTable(Catalog::load(), args[0]);
+    const Catalog catalog = Catalog::load();
     size_t next = 1;
+    Relation relation = parseJoins(args, next, catalog, requireTable(catalog, args[0]));
+    const TableDef& table = relation.table;
     const auto take = [&](const char* word) {
         if (next >= args.size() || args[next] != word) return false;
         ++next;
@@ -485,7 +629,7 @@ void selectRows(const Args& args) {
     if (next != args.size()) throw UsageError("Unexpected argument: " + args[next]);
 
     std::vector<Row> matches;
-    for (auto& row : storage::readRows(table.name, table.columns.size())) {
+    for (auto& row : relation.rows) {
         if (filter.matches(row)) matches.push_back(std::move(row));
     }
     if (orderBy >= 0) {

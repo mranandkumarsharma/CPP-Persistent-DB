@@ -196,6 +196,53 @@ class CdbTest(unittest.TestCase):
         self.assertIn("Unclosed quote", out)
         self.assertIn("ok", self.data("t"))
 
+    def shop(self):
+        self.users()
+        self.cdb("insert_karo", "users", "3", "Cy", "40")
+        self.cdb("table_banao", "orders", "id:int:pk", "user_id:int:fk=users.id", "item:string")
+        for order in (("10", "1", "pen"), ("11", "2", "ink"), ("12", "1", "pad"), ("13", "", "gum")):
+            self.cdb("insert_karo", "orders", *order)
+
+    def rows(self, *args):
+        lines = self.cdb("dikhao", *args).splitlines()
+        return [[c.strip() for c in line.strip("|").split("|")] for line in lines[3:-1]]
+
+    def test_join_uses_the_foreign_key_in_either_direction(self):
+        self.shop()
+        self.assertEqual([["pen", "Alice"], ["ink", "Bob"], ["pad", "Alice"]],
+                         self.rows("orders", "join", "users", "columns", "item,name"))
+        self.assertEqual([["Alice", "pen"], ["Alice", "pad"], ["Bob", "ink"]],
+                         self.rows("users", "join", "orders", "columns", "name,item"))
+
+    def test_left_join_filter_and_order(self):
+        self.shop()
+        self.assertEqual([["gum", ""]], self.rows("orders", "left", "join", "users",
+                                                  "columns", "item,name", "where", "name", "=", ""))
+        self.assertEqual([["Cy", ""], ["Bob", "ink"]],
+                         self.rows("users", "left", "join", "orders", "on", "user_id", "=",
+                                   "users.id", "columns", "name,item", "where", "users.id", ">", "1",
+                                   "order", "by", "users.id", "desc", "limit", "2"))
+        self.assertIn("orders.id", self.cdb("dikhao", "orders", "join", "users"))
+
+    def test_join_several_tables(self):
+        self.shop()
+        self.cdb("table_banao", "notes", "order_id:int:fk=orders.id", "text:string")
+        self.cdb("insert_karo", "notes", "12", "rush")
+        self.assertEqual([["Alice", "pad", "rush"]],
+                         self.rows("users", "join", "orders", "join", "notes",
+                                   "columns", "name,item,text"))
+
+    def test_join_errors(self):
+        self.shop()
+        self.cdb("table_banao", "other", "id:int", "label:string")
+        for tail in (["join", "other"], ["join", "orders"], ["join", "missing"],
+                     ["join", "other", "on", "item", "=", "other.id"],
+                     ["join", "other", "on", "orders.id", "=", "nope"]):
+            self.cdb("dikhao", "orders", *tail, code=1)
+        self.cdb("dikhao", "orders", "join", "users", "columns", "id", code=1)  # ambiguous
+        for tail in (["join"], ["join", "other", "on", "id"], ["left"]):
+            self.cdb("dikhao", "orders", *tail, code=2)
+
     def test_transactions(self):
         self.users()
         out = self.cdb("shell", stdin="begin\ninsert_karo users 3 Cy 1\ncount users\n"
