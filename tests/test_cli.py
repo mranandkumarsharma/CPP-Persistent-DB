@@ -243,6 +243,37 @@ class CdbTest(unittest.TestCase):
         for tail in (["join"], ["join", "other", "on", "id"], ["left"]):
             self.cdb("dikhao", "orders", *tail, code=2)
 
+    def test_aggregates(self):
+        self.shop()
+        self.assertEqual([["Alice", "40"]], self.rows("users", "columns", "min(name),max:age"))
+        self.assertEqual([["4", "3"]], self.rows("orders", "columns", "count(*),count(user_id)"))
+        self.assertEqual([["93", "31"]], self.rows("users", "columns", "sum(age),avg(age)"))
+        self.assertEqual([["0", "", ""]],
+                         self.rows("users", "columns", "count:*,sum:age,max:name", "where", "id", ">", "99"))
+
+    def test_group_by(self):
+        self.shop()
+        self.assertEqual([["Alice", "2"], ["Bob", "1"]],
+                         self.rows("orders", "join", "users", "columns", "name,count(*)",
+                                   "group", "by", "name", "order", "by", "count:*", "desc"))
+        self.assertEqual([["Bob", "1"]],
+                         self.rows("orders", "join", "users", "columns", "name,count(*)",
+                                   "group", "by", "users.name", "order", "by", "name", "desc",
+                                   "limit", "1"))
+        self.assertEqual([["1", "2"], ["2", "1"], ["", "1"]], self.rows("orders", "group", "by", "user_id"))
+        self.assertEqual([], self.rows("orders", "where", "id", "=", "0", "group", "by", "user_id"))
+
+    def test_aggregate_errors(self):
+        self.shop()
+        for tail in (["columns", "name,count(*)"], ["columns", "sum(name)"],
+                     ["group", "by", "nope"], ["columns", "count(*)", "order", "by", "age"],
+                     ["columns", "median(age)"]):
+            self.cdb("dikhao", "users", *tail, code=1)
+        self.cdb("dikhao", "users", "columns", "sum(*)", code=2)
+        self.cdb("dikhao", "users", "group", "age", code=2)
+        self.cdb("insert_karo", "users", "9", "Big", "9223372036854775807")
+        self.assertIn("overflow", self.cdb("dikhao", "users", "columns", "sum(age)", code=1))
+
     def test_transactions(self):
         self.users()
         out = self.cdb("shell", stdin="begin\ninsert_karo users 3 Cy 1\ncount users\n"

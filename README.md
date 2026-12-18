@@ -25,7 +25,7 @@ under the folder given by `cdb --db <folder> <command>`.
 |---|---|
 | Create table | `cdb table_banao <table> <col:type[:pk][:notnull][:fk=tbl.col]> ...` |
 | Insert | `cdb insert_karo <table> <value> ...` |
-| Select | `cdb dikhao <table> [join ...] [columns a,b] [where ...] [order by <col> [asc\|desc]] [limit n]` |
+| Select | `cdb dikhao <table> [join ...] [columns a,b] [where ...] [group by a,b] [order by <col> [asc\|desc]] [limit n]` |
 | Update | `cdb update_karo <table> change <col>=<value> [where ...]` |
 | Delete | `cdb delete_karo <table> [where ...]` |
 | Describe | `cdb describe_kro <table>` |
@@ -65,6 +65,18 @@ there is none, or more than one. `left join` keeps rows with no match, showing
 empty values. Columns are named `table.column`; the short name works when only
 one table has it. A table can appear only once, so self-joins are not supported.
 
+### Aggregates
+
+```bash
+cdb dikhao users columns "count(*),avg(age),max(age)"
+cdb dikhao orders join users columns name,count:* group by name order by count:* desc
+```
+
+Functions are `count`, `sum`, `avg`, `min` and `max`, written `sum(age)` (quote
+it in your shell) or `sum:age`. Empty values are ignored. Every plain column in
+`columns` must be listed in `group by`, and `order by` must name a selected
+column. There is no `having`.
+
 ### Transactions
 
 Inside the shell, `begin` starts a transaction and `commit` or `rollback` ends
@@ -98,5 +110,5 @@ interrupted. A lock keeps concurrent commands apart. Primary and foreign keys ar
 checked through in-memory indexes; there are no on-disk indexes, so queries read
 the whole table.
 
-Bundles [nlohmann/json](https://github.com/nlohmann/json) (MIT), used to read
+Released under the [MIT License](LICENSE). Bundles [nlohmann/json](https://github.com/nlohmann/json) (MIT), used to read
 tables created by early versions.
