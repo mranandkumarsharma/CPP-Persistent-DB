@@ -19,6 +19,10 @@ void removeFile(const std::string& path);
 std::vector<std::string> listFiles(const std::string& directory, const std::string& extension);
 
 std::string dataPath(const std::string& table);
+// Where a path relative to the root is on disk.
+std::string fullPath(const std::string& path);
+// True if the open transaction has changed this file.
+bool isPending(const std::string& path);
 
 // CSV encoding of one row (without the newline).
 std::string encodeRow(const Row& row);

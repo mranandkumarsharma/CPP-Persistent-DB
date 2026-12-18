@@ -46,7 +46,7 @@ cdb dikhao users columns name,age where age gt 18 and name like A order by age d
 ```
 
 A `where` clause is `<col> <op> <value>`, joined with `and` / `or` (`and` binds
-tighter; no parentheses). Operators: `=` `!=` `<` `<=` `>` `>=` `like`. On the
+tighter; parentheses group). Operators: `=` `!=` `<` `<=` `>` `>=` `like`. On the
 command line use `ne` `lt` `lte` `gt` `gte`, or quote the symbol: an unquoted `>`
 makes your shell write to a file.
 
@@ -75,7 +75,42 @@ cdb dikhao orders join users columns name,count:* group by name order by count:*
 Functions are `count`, `sum`, `avg`, `min` and `max`, written `sum(age)` (quote
 it in your shell) or `sum:age`. Empty values are ignored. Every plain column in
 `columns` must be listed in `group by`, and `order by` must name a selected
-column. There is no `having`.
+column. Use `having` to filter groups.
+
+### Indexes
+
+Indexes are automatic: every column of every table has one, and they are updated
+as part of each command that changes data (at `commit` inside a transaction).
+
+```bash
+cdb explain count users where age = 30   # shows which index is used
+```
+
+They speed up `=`, `<`, `<=`, `>` and `>=` in `dikhao` and `count` on one table.
+Each is a sorted file, `data/<table>.<column>.idx`, searched in place, so only
+matching rows are read. Joins, `like`, `!=` and conditions matching most of a
+table still read the whole file. Deleting an index file loses nothing.
+
+The cost is paid when writing: each change rebuilds the table's indexes, and
+each index takes about as much disk space as the data.
+
+### Grouping and changing tables
+
+```bash
+cdb dikhao users where "(" age lt 18 or age gt 65 ")" and name like A
+cdb dikhao orders columns user_id,count:* group by user_id having count:* gt 1
+cdb add_column users city:string
+cdb rename_column users city town
+cdb drop_column users town            # asks you to type yes
+```
+
+## Upgrading
+
+Data from earlier versions is read as it is, and upgrading never deletes it. One
+exception needs a manual step: the first version wrote values containing commas
+without quotes. Such a table is refused, unchanged, until you put the value in
+double quotes. The database is found relative to the current folder, so run `cdb`
+from the same place (or use `--db`).
 
 ### Transactions
 
@@ -107,8 +142,7 @@ checked first, and either all are added or none. Export will not overwrite a fil
 rows as CSV. Each command (or transaction) is atomic: files are written to a
 temporary copy and renamed into place, and a journal finishes a commit that was
 interrupted. A lock keeps concurrent commands apart. Primary and foreign keys are
-checked through in-memory indexes; there are no on-disk indexes, so queries read
-the whole table.
+checked through in-memory indexes.
 
 Released under the [MIT License](LICENSE). Bundles [nlohmann/json](https://github.com/nlohmann/json) (MIT), used to read
 tables created by early versions.
