@@ -1,8 +1,6 @@
 #include "Catalog.hpp"
 
 #include <algorithm>
-#include <filesystem>
-#include <fstream>
 #include <sstream>
 #include <stdexcept>
 
@@ -107,10 +105,10 @@ Catalog Catalog::parse(const std::string& text) {
 
 std::optional<TableDef> Catalog::loadLegacy(const std::string& name) {
     if (!isSafeName(name) || name == "catalog") return std::nullopt;
-    std::ifstream in("metadata/" + name + ".meta", std::ios::binary);
-    if (!in) return std::nullopt;
+    const auto content = storage::readFile("metadata/" + name + ".meta");
+    if (!content) return std::nullopt;
     try {
-        const auto json = nlohmann::json::parse(in);
+        const auto json = nlohmann::json::parse(*content);
         TableDef table;
         table.name = name;
         for (const auto& item : json.at("columns")) {
@@ -126,16 +124,12 @@ std::optional<TableDef> Catalog::loadLegacy(const std::string& name) {
 }
 
 Catalog Catalog::load() {
-    if (!std::filesystem::exists(kCatalogPath)) return Catalog{};
-    std::ifstream in(kCatalogPath, std::ios::binary);
-    if (!in) throw std::runtime_error(std::string("Cannot read ") + kCatalogPath);
-    std::ostringstream buffer;
-    buffer << in.rdbuf();
-    return parse(buffer.str());
+    const auto content = storage::readFile(kCatalogPath);
+    return content ? parse(*content) : Catalog{};
 }
 
 void Catalog::save() const {
-    storage::writeAtomically(kCatalogPath, serialize(*this));
+    storage::writeFile(kCatalogPath, serialize(*this));
 }
 
 bool Catalog::addTable(const TableDef& table) {

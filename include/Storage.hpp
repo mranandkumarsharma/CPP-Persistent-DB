@@ -1,10 +1,22 @@
 #pragma once
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace storage {
 
 using Row = std::vector<std::string>;
+
+// Folder holding data/ and metadata/. Defaults to the current directory.
+void setRoot(const std::string& directory);
+
+// Paths below are relative to the root. Inside a transaction, reads see the
+// pending changes and writes are held back until commit().
+std::optional<std::string> readFile(const std::string& path);
+void writeFile(const std::string& path, const std::string& content);
+void removeFile(const std::string& path);
+// Names (without extension) of the files in `directory` with `extension`.
+std::vector<std::string> listFiles(const std::string& directory, const std::string& extension);
 
 std::string dataPath(const std::string& table);
 
@@ -19,18 +31,27 @@ std::vector<Row> readRows(const std::string& table, size_t columns);
 void writeRows(const std::string& table, const std::vector<Row>& rows);
 
 // Write to a temporary file, flush it to disk, then rename over `path`.
+// `path` is used as given (not relative to the root).
 void writeAtomically(const std::string& path, const std::string& content);
 
-// Exclusive inter-process lock on the database in the current directory.
-class Lock {
+// A transaction holds an exclusive inter-process lock on the database. Changes
+// become visible together at commit(); a journal lets an interrupted commit be
+// finished by the next command. Destroying it without commit() discards them.
+class Transaction {
 public:
-    Lock();
-    ~Lock();
-    Lock(const Lock&) = delete;
-    Lock& operator=(const Lock&) = delete;
+    Transaction();
+    ~Transaction();
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
+    void commit();
 
 private:
-    int fd_ = -1;
+    bool outer_ = false;  // false when nested inside another transaction
+    bool done_ = false;
+    std::vector<std::pair<std::string, std::optional<std::string>>> snapshot_;
 };
+
+// Whether a database exists under the root (so that reads need not create one).
+bool exists();
 
 }  // namespace storage

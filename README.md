@@ -18,7 +18,8 @@ add `-G "MinGW Makefiles"` to the first command.
 
 ## Usage
 
-The database lives in `data/` and `metadata/` under the **current directory**.
+The database lives in `data/` and `metadata/` under the current directory, or
+under the folder given by `cdb --db <folder> <command>`.
 
 | Command | Syntax |
 |---|---|
@@ -29,6 +30,8 @@ The database lives in `data/` and `metadata/` under the **current directory**.
 | Delete | `cdb delete_karo <table> [where ...]` |
 | Describe | `cdb describe_kro <table>` |
 | Drop | `cdb drop_kro_table <table>` |
+| Count | `cdb count <table> [where ...]` |
+| Import / export CSV | `cdb import_csv <table> <file>`, `cdb export_csv <table> <file>` |
 | List tables | `cdb list_tables` |
 | Interactive shell | `cdb shell` |
 
@@ -50,6 +53,17 @@ makes your shell write to a file.
 `cdb shell` runs the same commands without the `cdb` prefix, and symbols need no
 quoting there.
 
+### Transactions
+
+Inside the shell, `begin` starts a transaction and `commit` or `rollback` ends
+it. Leaving the shell without `commit` discards the changes. Other commands wait
+while a transaction is open (on Windows they give up after about 10 seconds).
+
+### CSV
+
+The first line of an imported file names the columns, in any order. Every row is
+checked first, and either all are added or none. Export will not overwrite a file.
+
 ## Rules
 
 - Types are `int` (64-bit), `float` and `string`.
@@ -65,9 +79,11 @@ quoting there.
 ## Storage
 
 `metadata/catalog.meta` holds table definitions and `data/<table>.dat` holds
-rows as CSV. Writes go to a temporary file and are renamed into place, and
-writers take a lock, so concurrent commands do not lose each other's changes.
-Changes spanning several files are not transactional.
+rows as CSV. Each command (or transaction) is atomic: files are written to a
+temporary copy and renamed into place, and a journal finishes a commit that was
+interrupted. A lock keeps concurrent commands apart. Primary and foreign keys are
+checked through in-memory indexes; there are no on-disk indexes, so queries read
+the whole table.
 
 Bundles [nlohmann/json](https://github.com/nlohmann/json) (MIT), used to read
 tables created by early versions.

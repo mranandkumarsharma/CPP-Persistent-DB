@@ -17,3 +17,6 @@ bool valuesEqual(DataType type, const std::string& a, const std::string& b);
 
 // Typed ordering: negative, zero or positive, like strcmp. Empty values sort first.
 int compareValues(DataType type, const std::string& a, const std::string& b);
+
+// Canonical spelling, so that equal values give equal strings (used as index keys).
+std::string canonical(DataType type, const std::string& value);

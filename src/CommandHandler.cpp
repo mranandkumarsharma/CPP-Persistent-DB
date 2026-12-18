@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -32,7 +34,7 @@ struct UsageError : std::runtime_error {
 };
 
 const char* const kHelp =
-    "Usage: cdb <command> [args...]\n"
+    "Usage: cdb [--db <folder>] <command> [args...]\n"
     "  table_banao <table> <col:type[:pk][:notnull][:fk=tbl.col]> ...\n"
     "  insert_karo <table> <value> ...\n"
     "  dikhao <table> [columns a,b] [where ...] [order by <col> [asc|desc]] [limit <n>]\n"
@@ -40,8 +42,11 @@ const char* const kHelp =
     "  delete_karo <table> [where ...]\n"
     "  describe_kro <table>\n"
     "  drop_kro_table <table>\n"
+    "  count <table> [where ...]\n"
+    "  import_csv <table> <file>\n"
+    "  export_csv <table> <file>\n"
     "  list_tables\n"
-    "  shell                      interactive mode\n"
+    "  shell                      interactive mode; also begin, commit, rollback\n"
     "  help | --version\n"
     "where <col> <op> <value> [and|or <col> <op> <value>]...\n"
     "  <op>: = != < <= > >= like  (or: ne lt lte gt gte)\n";
@@ -157,28 +162,33 @@ void checkValue(const ColumnDef& col, const std::string& value) {
     }
 }
 
-bool containsValue(const std::vector<Row>& rows, int column, DataType type,
-                   const std::string& value) {
-    return std::any_of(rows.begin(), rows.end(), [&](const Row& row) {
-        return valuesEqual(type, row[column], value);
-    });
+// Index of the distinct non-empty values in one column.
+std::unordered_set<std::string> indexColumn(const std::vector<Row>& rows, int column, DataType type) {
+    std::unordered_set<std::string> index;
+    index.reserve(rows.size());
+    for (const auto& row : rows) {
+        if (!row[column].empty()) index.insert(canonical(type, row[column]));
+    }
+    return index;
 }
 
 // Primary key uniqueness for one column across all rows.
 void checkUnique(const std::vector<Row>& rows, int column, const ColumnDef& col) {
-    for (size_t i = 0; i < rows.size(); ++i) {
-        for (size_t j = i + 1; j < rows.size(); ++j) {
-            if (valuesEqual(col.type, rows[i][column], rows[j][column])) {
-                throw std::runtime_error("Duplicate primary key in column '" + col.name +
-                                         "': " + rows[j][column]);
-            }
+    std::unordered_set<std::string> seen;
+    seen.reserve(rows.size());
+    for (const auto& row : rows) {
+        if (!seen.insert(canonical(col.type, row[column])).second) {
+            throw std::runtime_error("Duplicate primary key in column '" + col.name +
+                                     "': " + row[column]);
         }
     }
 }
 
 // Every non-empty foreign key in `rows` must exist in the referenced column.
-void checkForeignKey(const Catalog& catalog, const ColumnDef& col, const std::vector<Row>& rows,
-                     int column) {
+// `own` is the content the table being changed will have, for self-references.
+void checkForeignKey(const Catalog& catalog, const TableDef& table, int column,
+                     const std::vector<Row>& rows, const std::vector<Row>& own) {
+    const ColumnDef& col = table.columns[column];
     if (!col.hasForeignKey) return;
     const TableDef target = requireTable(catalog, col.fkTable);
     const int targetColumn = target.columnIndex(col.fkColumn);
@@ -186,9 +196,11 @@ void checkForeignKey(const Catalog& catalog, const ColumnDef& col, const std::ve
         throw std::runtime_error("FK references missing column: " + col.fkTable + "." +
                                  col.fkColumn);
     }
-    const auto targetRows = storage::readRows(target.name, target.columns.size());
+    const auto index = indexColumn(
+        target.name == table.name ? own : storage::readRows(target.name, target.columns.size()),
+        targetColumn, col.type);
     for (const auto& row : rows) {
-        if (!row[column].empty() && !containsValue(targetRows, targetColumn, col.type, row[column])) {
+        if (!row[column].empty() && !index.count(canonical(col.type, row[column]))) {
             throw std::runtime_error("Foreign key violation: " + row[column] + " not found in " +
                                      col.fkTable + "." + col.fkColumn);
         }
@@ -207,10 +219,12 @@ void checkReferences(const Catalog& catalog, const TableDef& table, const std::v
             const auto childRows = child.name == table.name
                                        ? after
                                        : storage::readRows(child.name, child.columns.size());
+            const auto old = indexColumn(before, parent, col.type);
+            const auto kept = indexColumn(after, parent, col.type);
             for (const auto& row : childRows) {
                 if (row[c].empty()) continue;
-                if (containsValue(before, parent, col.type, row[c]) &&
-                    !containsValue(after, parent, col.type, row[c])) {
+                const std::string key = canonical(col.type, row[c]);
+                if (old.count(key) && !kept.count(key)) {
                     throw std::runtime_error("Foreign key violation: " + child.name + "." +
                                              col.name + " still references " + row[c]);
                 }
@@ -272,7 +286,7 @@ void createTable(const Args& args) {
     }
     if (primaryKeys > 1) throw UsageError("Only one primary key column is supported");
 
-    storage::Lock lock;
+    storage::Transaction transaction;
     Catalog catalog = Catalog::load();
     if (catalog.getTable(table.name)) {
         throw std::runtime_error("Table already exists: " + table.name);
@@ -291,54 +305,112 @@ void createTable(const Args& args) {
     }
 
     const std::string path = storage::dataPath(table.name);
-    if (std::filesystem::exists(path) && std::filesystem::file_size(path) > 0) {
+    if (!storage::readFile(path).value_or("").empty()) {
         throw std::runtime_error("Refusing to overwrite existing data file: " + path);
     }
     storage::writeRows(table.name, {});
     catalog.addTable(table);
     catalog.save();
+    transaction.commit();
     std::cout << "Table '" << table.name << "' created.\n";
 }
 
-void insertRow(const Args& args) {
-    if (args.empty()) throw UsageError("insert_karo needs a table name");
-    storage::Lock lock;
-    const Catalog catalog = Catalog::load();
-    const TableDef table = requireTable(catalog, args[0]);
-    const Row row(args.begin() + 1, args.end());
+// Validates `added` against the table and appends them, all or nothing.
+void addRows(const Catalog& catalog, const TableDef& table, const std::vector<Row>& added) {
+    auto rows = storage::readRows(table.name, table.columns.size());
+    rows.insert(rows.end(), added.begin(), added.end());
+    for (size_t i = 0; i < table.columns.size(); ++i) {
+        const ColumnDef& col = table.columns[i];
+        const int column = static_cast<int>(i);
+        for (const auto& row : added) checkValue(col, row[i]);
+        if (col.isPrimaryKey) checkUnique(rows, column, col);
+        checkForeignKey(catalog, table, column, added, rows);
+    }
+    storage::writeRows(table.name, rows);
+}
+
+void checkWidth(const TableDef& table, const Row& row) {
     if (row.size() != table.columns.size()) {
         throw std::runtime_error("Expected " + std::to_string(table.columns.size()) +
                                  " values, got " + std::to_string(row.size()));
     }
+}
 
-    auto rows = storage::readRows(table.name, table.columns.size());
-    rows.push_back(row);
-    for (size_t i = 0; i < row.size(); ++i) {
-        const ColumnDef& col = table.columns[i];
-        checkValue(col, row[i]);
-        if (col.isPrimaryKey &&
-            std::any_of(rows.begin(), rows.end() - 1, [&](const Row& other) {
-                return valuesEqual(col.type, other[i], row[i]);
-            })) {
-            throw std::runtime_error("Duplicate primary key in column '" + col.name + "': " + row[i]);
-        }
+void insertRow(const Args& args) {
+    if (args.empty()) throw UsageError("insert_karo needs a table name");
+    storage::Transaction transaction;
+    const Catalog catalog = Catalog::load();
+    const TableDef table = requireTable(catalog, args[0]);
+    const Row row(args.begin() + 1, args.end());
+    checkWidth(table, row);
+    addRows(catalog, table, {row});
+    transaction.commit();
+    std::cout << "Inserted 1 row into '" << table.name << "'.\n";
+}
+
+void exportCsv(const Args& args) {
+    if (args.size() != 2) throw UsageError("Use: export_csv <table> <file>");
+    const TableDef table = requireTable(Catalog::load(), args[0]);
+    if (std::filesystem::exists(args[1])) {
+        throw std::runtime_error("File already exists: " + args[1]);
     }
-    for (size_t i = 0; i < row.size(); ++i) {
-        const ColumnDef& col = table.columns[i];
-        if (!col.hasForeignKey || row[i].empty()) continue;
-        if (col.fkTable != table.name) {
-            checkForeignKey(catalog, col, {row}, static_cast<int>(i));
+    Row header;
+    for (const auto& col : table.columns) header.push_back(col.name);
+    const auto rows = storage::readRows(table.name, table.columns.size());
+    std::string content = storage::encodeRow(header) + '\n';
+    for (const auto& row : rows) content += storage::encodeRow(row) + '\n';
+    storage::writeAtomically(args[1], content);
+    std::cout << "Exported " << rows.size() << " row(s) to " << args[1] << ".\n";
+}
+
+// The first line names the columns, in any order. All rows are added, or none.
+void importCsv(const Args& args) {
+    if (args.size() != 2) throw UsageError("Use: import_csv <table> <file>");
+    std::ifstream in(args[1], std::ios::binary);
+    if (!in) throw std::runtime_error("Cannot open " + args[1]);
+
+    storage::Transaction transaction;
+    const Catalog catalog = Catalog::load();
+    const TableDef table = requireTable(catalog, args[0]);
+    std::vector<int> order;  // table column for each CSV column
+    std::vector<Row> added;
+    std::string line;
+    for (size_t number = 1; std::getline(in, line); ++number) {
+        if (number == 1 && line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);
+        if (trim(line).empty()) continue;
+        const auto bad = [&](const std::string& why) {
+            return std::runtime_error(args[1] + ":" + std::to_string(number) + ": " + why);
+        };
+        Row fields;
+        if (!storage::decodeRow(line, fields)) throw bad("bad quoting (multi-line values are not supported)");
+        if (fields.size() != table.columns.size()) throw bad("wrong number of values");
+        if (order.empty()) {
+            std::set<int> seen;
+            for (const auto& name : fields) {
+                const int column = table.columnIndex(name);
+                if (column < 0 || !seen.insert(column).second) throw bad("unexpected column: " + name);
+                order.push_back(column);
+            }
             continue;
         }
-        // Self-reference: `rows` already holds the new row, which may point at itself.
-        const int target = table.columnIndex(col.fkColumn);
-        if (target < 0 || !containsValue(rows, target, col.type, row[i])) {
-            throw std::runtime_error("Foreign key violation: " + row[i] + " not found in " +
-                                     col.fkTable + "." + col.fkColumn);
-        }
+        Row row(fields.size());
+        for (size_t i = 0; i < fields.size(); ++i) row[order[i]] = fields[i];
+        added.push_back(std::move(row));
     }
-    storage::writeRows(table.name, rows);
-    std::cout << "Inserted 1 row into '" << table.name << "'.\n";
+    if (order.empty()) throw std::runtime_error("No header line in " + args[1]);
+    addRows(catalog, table, added);
+    transaction.commit();
+    std::cout << "Imported " << added.size() << " row(s) into '" << table.name << "'.\n";
+}
+
+void countRows(const Args& args) {
+    if (args.empty()) throw UsageError("count needs a table name");
+    const TableDef table = requireTable(Catalog::load(), args[0]);
+    const Filter filter = parseFilter(args, 1, table);
+    const auto rows = storage::readRows(table.name, table.columns.size());
+    std::cout << std::count_if(rows.begin(), rows.end(),
+                               [&](const Row& row) { return filter.matches(row); })
+              << "\n";
 }
 
 // Display width in code points, so that UTF-8 text lines up.
@@ -442,13 +514,8 @@ void listTables(const Args& args) {
     const Catalog catalog = Catalog::load();
     for (const auto& table : catalog.tables()) names.insert(table.name);
     // Tables from early versions exist only as metadata/<name>.meta.
-    if (std::filesystem::is_directory("metadata")) {
-        for (const auto& entry : std::filesystem::directory_iterator("metadata")) {
-            const auto& path = entry.path();
-            if (path.extension() == ".meta" && path.stem() != "catalog") {
-                names.insert(path.stem().string());
-            }
-        }
+    for (const auto& name : storage::listFiles("metadata", ".meta")) {
+        if (name != "catalog") names.insert(name);
     }
     for (const auto& name : names) std::cout << name << "\n";
 }
@@ -462,7 +529,7 @@ void updateRows(const Args& args) {
     const std::string column = trim(args[2].substr(0, equals));
     const std::string value = args[2].substr(equals + 1);
 
-    storage::Lock lock;
+    storage::Transaction transaction;
     const Catalog catalog = Catalog::load();
     const TableDef table = requireTable(catalog, args[0]);
     const int index = table.columnIndex(column);
@@ -481,19 +548,11 @@ void updateRows(const Args& args) {
     }
     if (count > 0) {
         if (col.isPrimaryKey) checkUnique(after, index, col);
-        if (col.hasForeignKey) {
-            if (col.fkTable == table.name) {
-                const int target = table.columnIndex(col.fkColumn);
-                if (!value.empty() && !containsValue(after, target, col.type, value)) {
-                    throw std::runtime_error("Foreign key violation: " + value + " not found");
-                }
-            } else {
-                checkForeignKey(catalog, col, {Row{value}}, 0);
-            }
-        }
+        checkForeignKey(catalog, table, index, after, after);
         checkReferences(catalog, table, before, after);
         storage::writeRows(table.name, after);
     }
+    transaction.commit();
     std::cout << "Updated " << count << " row(s).\n";
 }
 
@@ -507,7 +566,7 @@ void deleteRows(const Args& args) {
         return;
     }
 
-    storage::Lock lock;
+    storage::Transaction transaction;
     const Catalog catalog = Catalog::load();
     const TableDef table = requireTable(catalog, args[0]);
     const Filter filter = parseFilter(args, 1, table);
@@ -520,6 +579,7 @@ void deleteRows(const Args& args) {
         checkReferences(catalog, table, before, after);
         storage::writeRows(table.name, after);
     }
+    transaction.commit();
     std::cout << "Deleted " << before.size() - after.size() << " row(s).\n";
 }
 
@@ -532,7 +592,7 @@ void dropTable(const Args& args) {
         return;
     }
 
-    storage::Lock lock;
+    storage::Transaction transaction;
     Catalog catalog = Catalog::load();
     requireTable(catalog, name);
     for (const auto& other : catalog.tables()) {
@@ -545,8 +605,9 @@ void dropTable(const Args& args) {
     }
     catalog.removeTable(name);
     catalog.save();
-    std::filesystem::remove("metadata/" + name + ".meta");  // legacy schema, if any
-    std::filesystem::remove(storage::dataPath(name));
+    storage::removeFile("metadata/" + name + ".meta");  // legacy schema, if any
+    storage::removeFile(storage::dataPath(name));
+    transaction.commit();
     std::cout << "Table '" << name << "' dropped.\n";
 }
 
@@ -573,6 +634,9 @@ void dispatch(const std::string& command, const Args& args) {
     else if (command == "drop_kro_table") dropTable(args);
     else if (command == "describe_kro") describeTable(args);
     else if (command == "list_tables") listTables(args);
+    else if (command == "count") countRows(args);
+    else if (command == "export_csv") exportCsv(args);
+    else if (command == "import_csv") importCsv(args);
     else if (command == "help" || command == "--help") std::cout << kHelp;
     else if (command == "--version") std::cout << "cdb " << CDB_VERSION << "\n";
     else throw UsageError("Unknown command: " + command);
@@ -581,7 +645,16 @@ void dispatch(const std::string& command, const Args& args) {
 // Runs one command, reporting errors. Returns its exit code.
 int run(const std::string& command, const Args& args) {
     try {
+        // Reads lock too, so they never see a half-applied commit. Commands that
+        // prompt take the lock themselves, after the answer.
+        std::optional<storage::Transaction> reading;
+        if ((command == "dikhao" || command == "describe_kro" || command == "list_tables" ||
+             command == "count" || command == "export_csv") &&
+            storage::exists()) {
+            reading.emplace();
+        }
         dispatch(command, args);
+        if (reading) reading->commit();
         return 0;
     } catch (const UsageError& e) {
         std::cerr << "Error: " << e.what() << "\nRun 'cdb help' for usage.\n";
@@ -598,6 +671,7 @@ int shell() {
     if (terminal) std::cout << "Type 'help' for commands, 'exit' to quit.\n";
     int status = 0;
     std::string line;
+    std::optional<storage::Transaction> transaction;
     while (true) {
         if (terminal) std::cout << "cdb> " << std::flush;
         if (!std::getline(std::cin, line)) break;
@@ -611,8 +685,32 @@ int shell() {
         }
         if (words.empty()) continue;
         if (words[0] == "exit" || words[0] == "quit") break;
-        if (run(words[0], Args(words.begin() + 1, words.end())) != 0) status = 1;
+        const std::string& command = words[0];
+        if (words.size() == 1 && (command == "begin" || command == "commit" || command == "rollback")) {
+            try {
+                if ((command == "begin") == transaction.has_value()) {
+                    throw std::runtime_error(transaction ? "A transaction is already open"
+                                                         : "No transaction is open");
+                }
+                if (command == "begin") {
+                    transaction.emplace();
+                } else {
+                    if (command == "commit") transaction->commit();
+                    transaction.reset();
+                }
+                std::cout << command << " ok\n";
+            } catch (const std::exception& e) {
+                std::cerr << "Error: " << e.what() << "\n";
+                status = 1;
+            }
+        } else if (run(command, Args(words.begin() + 1, words.end())) != 0) {
+            status = 1;
+        }
         std::cout << std::flush;
+    }
+    if (transaction) {
+        std::cerr << "Error: transaction not committed; changes discarded\n";
+        status = 1;
     }
     return status;
 }
@@ -620,6 +718,11 @@ int shell() {
 }  // namespace
 
 int CommandHandler::execute(int argc, char** argv) {
+    if (argc > 2 && std::string(argv[1]) == "--db") {
+        storage::setRoot(argv[2]);
+        argc -= 2;
+        argv += 2;
+    }
     if (argc < 2) {
         std::cerr << kHelp;
         return 2;

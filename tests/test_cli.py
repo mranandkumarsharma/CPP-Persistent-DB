@@ -196,6 +196,69 @@ class CdbTest(unittest.TestCase):
         self.assertIn("Unclosed quote", out)
         self.assertIn("ok", self.data("t"))
 
+    def test_transactions(self):
+        self.users()
+        out = self.cdb("shell", stdin="begin\ninsert_karo users 3 Cy 1\ncount users\n"
+                       "insert_karo users 3 Dup 1\nrollback\ncount users\n", code=1)
+        self.assertEqual(["3", "2"], [l for l in out.splitlines() if l.isdigit()])
+        self.cdb("shell", stdin="begin\ntable_banao t id:int\ninsert_karo t 1\n"
+                 "drop_kro_table users\nyes\nlist_tables\ncommit\n")
+        self.assertEqual("t\n", self.cdb("list_tables"))
+        self.assertFalse((self.dir / "data" / "users.dat").exists())
+        self.assertFalse((self.dir / "metadata" / "journal").exists())
+        before = self.data("t")
+        self.cdb("shell", stdin="begin\ninsert_karo t 2\n", code=1)  # never committed
+        self.assertEqual(before, self.data("t"))
+        self.cdb("shell", stdin="commit\n", code=1)
+        self.cdb("shell", stdin="begin\nbegin\nrollback\n", code=1)
+
+    def test_interrupted_commit_is_finished(self):
+        self.users()
+        journal = self.dir / "metadata" / "journal"
+        row = b"7,Zed,1\n"
+        journal.write_bytes(b"W %d data/users.dat\n%s\nend\n" % (len(row), row))
+        self.assertIn("Zed", self.cdb("dikhao", "users"))
+        self.assertFalse(journal.exists())
+        for damaged in (b"W 3 data/users.dat\nab", b"D ../x\nend\n", b"D data/users.dat\n"):
+            journal.write_bytes(damaged)
+            self.cdb("dikhao", "users", code=1)
+            self.assertIn("Zed", self.data())
+
+    def test_db_option(self):
+        self.cdb("--db", "other", "table_banao", "t", "id:int")
+        self.cdb("--db", "other", "insert_karo", "t", "1")
+        self.assertEqual("1\n", self.cdb("--db", "other", "count", "t"))
+        self.assertTrue((self.dir / "other" / "data" / "t.dat").exists())
+        self.assertFalse((self.dir / "data").exists())
+
+    def test_csv_import_export(self):
+        self.users()
+        self.cdb("insert_karo", "users", "3", 'Smith, "Jo"', "")
+        self.cdb("export_csv", "users", "out.csv")
+        self.cdb("export_csv", "users", "out.csv", code=1)
+        self.cdb("delete_karo", "users", stdin="yes\n")
+        self.assertIn("Imported 3", self.cdb("import_csv", "users", "out.csv"))
+        self.assertIn('Smith, "Jo"', self.cdb("dikhao", "users"))
+        before = self.data()
+        for text in ("id,name,age\n4,Ok,1\n1,Duplicate,1\n", "id,name\n4,x\n",
+                     "id,name,name\n4,x,y\n", "id,name,age\n4,x,old\n", ""):
+            (self.dir / "bad.csv").write_text(text)
+            self.cdb("import_csv", "users", "bad.csv", code=1)
+            self.assertEqual(before, self.data())
+        (self.dir / "ok.csv").write_text("\ufeffname,age,id\r\nNew,5,4\r\n", encoding="utf-8")
+        self.cdb("import_csv", "users", "ok.csv")
+        self.assertIn("4,New,5", self.data())
+
+    def test_large_import_with_keys_is_fast(self):
+        self.cdb("table_banao", "p", "id:int:pk")
+        self.cdb("table_banao", "c", "id:int:pk", "p:int:fk=p.id")
+        rows = range(50000)
+        (self.dir / "p.csv").write_text("id\n" + "".join(f"{i}\n" for i in rows))
+        (self.dir / "c.csv").write_text("id,p\n" + "".join(f"{i},{i}\n" for i in rows))
+        self.cdb("import_csv", "p", "p.csv")
+        self.cdb("import_csv", "c", "c.csv")
+        self.assertEqual("50000\n", self.cdb("count", "c"))
+
     def test_usage_and_exit_codes(self):
         self.cdb(code=2)
         self.cdb("nope", code=2)

@@ -2,6 +2,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -74,4 +75,19 @@ int compareValues(DataType type, const std::string& a, const std::string& b) {
         if (parseFloat(a, x) && parseFloat(b, y)) return (x > y) - (x < y);
     }
     return a.compare(b);
+}
+
+std::string canonical(DataType type, const std::string& value) {
+    if (type == DataType::INT) {
+        long long x = 0;
+        if (parseInt(value, x)) return std::to_string(x);
+    } else if (type == DataType::FLOAT) {
+        double x = 0;
+        if (parseFloat(value, x)) {
+            char text[40];
+            std::snprintf(text, sizeof text, "%.17g", x + 0.0);  // + 0.0 folds -0
+            return text;
+        }
+    }
+    return value;
 }
