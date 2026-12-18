@@ -1,6 +1,7 @@
 """Black-box tests of the cdb executable. Run through ctest, or set CDB_BIN."""
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -273,6 +274,136 @@ class CdbTest(unittest.TestCase):
         self.cdb("dikhao", "users", "group", "age", code=2)
         self.cdb("insert_karo", "users", "9", "Big", "9223372036854775807")
         self.assertIn("overflow", self.cdb("dikhao", "users", "columns", "sum(age)", code=1))
+
+    def big(self, count=600):
+        self.cdb("table_banao", "n", "id:int:pk", "group:int", "name:string")
+        rows = "".join(f"{i},{i % 50},item{i:04d}\n" for i in range(count))
+        (self.dir / "n.csv").write_text("id,group,name\n" + rows)
+        self.cdb("import_csv", "n", "n.csv")
+
+    def plan(self, *where):
+        return self.cdb("explain", "count", "n", "where", *where)
+
+    def count(self, *where):
+        return int(self.cdb("count", "n", "where", *where))
+
+    def index_files(self):
+        return sorted(p.name for p in (self.dir / "data").glob("*.idx"))
+
+    def hide_indexes(self):
+        """Directories in place of the index files force full scans."""
+        for name in self.index_files():
+            (self.dir / "data" / name).unlink()
+            (self.dir / "data" / name).mkdir()
+
+    def test_every_change_updates_the_indexes(self):
+        self.cdb("table_banao", "t", "id:int:pk", "v:string")
+        self.assertEqual(["t.id.idx", "t.v.idx"], self.index_files())
+
+        def fresh():
+            stamp = (self.dir / "data" / "t.dat").stat().st_size
+            for name in self.index_files():
+                header = (self.dir / "data" / name).read_bytes()[8:16]
+                self.assertEqual(stamp, int.from_bytes(header, sys.byteorder), name)
+
+        for command in (["insert_karo", "t", "1", "a"], ["insert_karo", "t", "2", "bb"],
+                        ["update_karo", "t", "change", "v=longer", "where", "id", "=", "1"],
+                        ["delete_karo", "t", "where", "id", "=", "2"]):
+            self.cdb(*command)
+            fresh()
+        self.cdb("add_column", "t", "n:int")
+        self.assertEqual(["t.id.idx", "t.n.idx", "t.v.idx"], self.index_files())
+        self.cdb("rename_column", "t", "v", "w")
+        self.assertEqual(["t.id.idx", "t.n.idx", "t.w.idx"], self.index_files())
+        self.cdb("drop_column", "t", "n", stdin="yes\n")
+        self.assertEqual(["t.id.idx", "t.w.idx"], self.index_files())
+        self.cdb("shell", stdin="begin\ninsert_karo t 3 c\ncommit\n")
+        fresh()
+        self.cdb("shell", stdin="begin\ndrop_kro_table t\nyes\nrollback\n")
+        self.assertEqual(["t.id.idx", "t.w.idx"], self.index_files())
+        self.cdb("drop_kro_table", "t", stdin="yes\n")
+        self.assertEqual([], self.index_files())
+
+    def test_indexed_queries_match_full_scans(self):
+        self.big()
+        queries = [("id", "=", "42"), ("id", "=", "042"), ("id", "<", "7"), ("id", "<=", "7"),
+                   ("id", ">", "590"), ("id", ">=", "590"), ("id", "=", "9999"),
+                   ("group", "=", "3"), ("name", ">=", "item0590"),
+                   ("group", "=", "3", "and", "name", "like", "1"),
+                   ("id", "=", "1", "or", "group", "=", "4"),
+                   ("(", "id", "<", "9", "or", "id", ">", "595", ")", "and", "group", "!=", "1"),
+                   ("group", "=", "x"), ("id", "=", "5", "or", "name", "like", "0001")]
+        indexed = [self.cdb("dikhao", "n", "where", *q) for q in queries]
+        self.hide_indexes()
+        self.assertEqual(indexed, [self.cdb("dikhao", "n", "where", *q) for q in queries])
+        for path in (self.dir / "data").glob("*.idx"):
+            path.rmdir()
+        self.assertIn("index n.id: read 1 row(s)", self.plan("id", "=", "42"))
+        self.assertIn("index n.group: read 12 row(s)", self.plan("group", "=", "3"))
+        self.assertIn("index n.group, n.id", self.plan("id", "=", "1", "or", "group", "=", "4"))
+        self.assertIn("full scan", self.plan("name", "like", "1"))
+        self.assertIn("full scan", self.plan("id", ">", "1"))  # most of the table
+
+    def test_index_follows_changes_and_survives_damage(self):
+        self.big()
+        self.assertEqual(1, self.count("id", "=", "10"))
+        self.cdb("delete_karo", "n", "where", "id", "=", "10")
+        self.assertEqual(0, self.count("id", "=", "10"))
+        self.cdb("insert_karo", "n", "10", "1", "back")
+        self.assertEqual(1, self.count("id", "=", "10"))
+        data = self.dir / "data" / "n.dat"
+        data.write_text(data.read_text().replace("\n20,20,", "\n7000,20,"))  # edited by hand
+        self.assertEqual(1, self.count("id", "=", "7000"))
+        idx = self.dir / "data" / "n.id.idx"
+        for damage in (b"", b"junk" * 100, idx.read_bytes()[:40]):
+            idx.write_bytes(damage)
+            self.assertEqual(1, self.count("id", "=", "7000"))
+        out = self.cdb("shell", stdin="begin\ninsert_karo n 8000 1 x\ncount n where id = 8000\nrollback\n"
+                       "count n where id = 8000\n")
+        self.assertEqual(["1", "0"], [l for l in out.splitlines() if l.isdigit()])
+
+    def test_parentheses_and_having(self):
+        self.shop()
+        self.assertEqual([["Alice"], ["Bob"]], self.rows(
+            "users", "columns", "name", "where", "(", "id", "=", "1", "or", "id", "=", "2", ")",
+            "and", "age", ">", "1"))
+        self.assertEqual([["1", "2"]], self.rows(
+            "orders", "columns", "user_id,count:*", "group", "by", "user_id", "having", "count:*", ">", "1"))
+        self.assertEqual([["1", "2"], ["2", "1"]], self.rows(
+            "orders", "columns", "user_id,count:*", "group", "by", "user_id",
+            "having", "(", "user_id", "=", "1", "or", "user_id", "=", "2", ")", "and", "count:*", "gt", "0"))
+        for tail in (["where", "(", "id", "=", "1"], ["where", "id", "=", "1", ")"],
+                     ["where", "(", ")"], ["having", "id", "=", "1"]):
+            self.cdb("dikhao", "users", *tail, code=2)
+        before = self.data()
+        self.cdb("delete_karo", "users", "where", "(", "id", "=", "3", stdin="yes\n", code=2)
+        self.assertEqual(before, self.data())
+
+    def test_changing_columns_keeps_data(self):
+        self.shop()
+        self.cdb("add_column", "users", "city:string")
+        self.assertIn("Alice", self.cdb("dikhao", "users", "where", "city", "=", ""))
+        self.cdb("add_column", "users", "x:int:notnull", code=1)
+        self.cdb("add_column", "users", "x:int:pk", code=1)
+        self.cdb("add_column", "users", "name:int", code=1)
+        self.cdb("rename_column", "users", "id", "uid")
+        self.cdb("insert_karo", "orders", "14", "2", "cap")  # foreign key followed the rename
+        self.cdb("insert_karo", "orders", "15", "99", "no", code=1)
+        self.cdb("drop_column", "users", "uid", stdin="yes\n", code=1)  # referenced
+        self.assertIn("cancelled", self.cdb("drop_column", "users", "age", stdin="no\n"))
+        self.cdb("drop_column", "users", "age", stdin="yes\n")
+        self.assertIn("1,Alice,", self.data().splitlines()[0])
+        self.assertNotIn("age", self.cdb("describe_kro", "users"))
+
+    def test_changing_a_legacy_table(self):
+        (self.dir / "metadata").mkdir()
+        (self.dir / "data").mkdir()
+        (self.dir / "metadata" / "old.meta").write_text('{"columns":[{"name":"id","type":"int"}]}')
+        (self.dir / "data" / "old.dat").write_text("1\n2\n")
+        self.cdb("add_column", "old", "note:string")
+        self.assertFalse((self.dir / "metadata" / "old.meta").exists())
+        self.assertEqual("2\n", self.cdb("count", "old"))
+        self.assertIn("note", self.cdb("describe_kro", "old"))
 
     def test_transactions(self):
         self.users()

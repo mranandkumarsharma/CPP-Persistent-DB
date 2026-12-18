@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(CDB VERSION 1.0.0 LANGUAGES CXX)
+project(CDB VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,7 +13,10 @@ add_executable(cdb
     src/Catalog.cpp
     src/CommandHandler.cpp
     src/DataType.cpp
+    src/Filter.cpp
+    src/Index.cpp
     src/Main.cpp
+    src/Query.cpp
     src/Storage.cpp
     src/Utility.cpp
 )

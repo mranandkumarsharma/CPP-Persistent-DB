@@ -4,18 +4,12 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
-#include <limits>
-#include <map>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -27,23 +21,30 @@
 #endif
 
 #include "Catalog.hpp"
+#include "Common.hpp"
+#include "Filter.hpp"
+#include "Index.hpp"
+#include "Query.hpp"
 #include "Storage.hpp"
 #include "Utility.hpp"
 
-namespace {
-
-using Args = std::vector<std::string>;
 using storage::Row;
 
-struct UsageError : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
+TableDef requireTable(const Catalog& catalog, const std::string& name) {
+    auto table = catalog.getTable(name);
+    if (!table) throw std::runtime_error("Table not found: " + name);
+    return *table;
+}
+
+namespace {
+
 
 const char* const kHelp =
     "Usage: cdb [--db <folder>] <command> [args...]\n"
     "  table_banao <table> <col:type[:pk][:notnull][:fk=tbl.col]> ...\n"
     "  insert_karo <table> <value> ...\n"
-    "  dikhao <table> [[left] join <table> [on <col> = <col>]] [columns a,b] [where ...] [group by a,b] [order by <col> [asc|desc]] [limit <n>]\n"
+    "  dikhao <table> [[left] join <table> [on <col> = <col>]] [columns a,b] [where ...]\n"
+    "                 [group by a,b] [having ...] [order by <col> [asc|desc]] [limit <n>]\n"
     "  update_karo <table> change <col>=<value> [where ...]\n"
     "  delete_karo <table> [where ...]\n"
     "  describe_kro <table>\n"
@@ -52,127 +53,14 @@ const char* const kHelp =
     "  import_csv <table> <file>\n"
     "  export_csv <table> <file>\n"
     "    columns may use count(*) count sum avg min max, also written sum:col\n"
+    "  add_column <table> <col:type> | rename_column <table> <old> <new>\n"
+    "  drop_column <table> <col>\n"
+    "  explain (dikhao|count) <table> ...\n"
     "  list_tables\n"
     "  shell                      interactive mode; also begin, commit, rollback\n"
     "  help | --version\n"
-    "where <col> <op> <value> [and|or <col> <op> <value>]...\n"
+    "where <col> <op> <value> [and|or ...]   ( ) group, as separate words\n"
     "  <op>: = != < <= > >= like  (or: ne lt lte gt gte)\n";
-
-TableDef requireTable(const Catalog& catalog, const std::string& name) {
-    auto table = catalog.getTable(name);
-    if (!table) throw std::runtime_error("Table not found: " + name);
-    return *table;
-}
-
-struct Condition {
-    int column = 0;
-    DataType type = DataType::STRING;
-    std::string op;
-    std::string value;
-
-    bool matches(const Row& row) const {
-        const std::string& cell = row[column];
-        if (op == "like") return cell.find(value) != std::string::npos;
-        if (op == "=") return valuesEqual(type, cell, value);
-        if (op == "!=") return !valuesEqual(type, cell, value);
-        if (cell.empty()) return false;  // no value is neither above nor below
-        const int order = compareValues(type, cell, value);
-        if (op == "<") return order < 0;
-        if (op == "<=") return order <= 0;
-        if (op == ">") return order > 0;
-        return order >= 0;
-    }
-};
-
-// Conditions in "or of ands" form; empty matches every row.
-struct Filter {
-    std::vector<std::vector<Condition>> groups;
-
-    bool active() const { return !groups.empty(); }
-    bool matches(const Row& row) const {
-        return !active() || std::any_of(groups.begin(), groups.end(), [&](const auto& group) {
-            return std::all_of(group.begin(), group.end(),
-                               [&](const Condition& c) { return c.matches(row); });
-        });
-    }
-};
-
-// Index of `name`, or -1. In a joined table the columns are called
-// "table.column", and the bare column name works if only one table has it.
-int findColumn(const TableDef& table, const std::string& name) {
-    int found = table.columnIndex(name);
-    if (found >= 0 || name.find('.') != std::string::npos) return found;
-    const std::string suffix = "." + name;
-    for (size_t i = 0; i < table.columns.size(); ++i) {
-        const std::string& full = table.columns[i].name;
-        if (full.size() <= suffix.size() ||
-            full.compare(full.size() - suffix.size(), suffix.size(), suffix) != 0) {
-            continue;
-        }
-        if (found >= 0) {
-            throw std::runtime_error("Ambiguous column: " + name + " (write it as table.column)");
-        }
-        found = static_cast<int>(i);
-    }
-    return found;
-}
-
-int requireColumn(const TableDef& table, const std::string& name) {
-    const int index = findColumn(table, name);
-    if (index < 0) throw std::runtime_error("Column not found: " + name);
-    return index;
-}
-
-// The word forms avoid the operating system shell treating < and > as redirects.
-std::string parseOperator(const std::string& op) {
-    if (op == "=" || op == "like" || op == "!=" || op == "<" || op == "<=" || op == ">" ||
-        op == ">=") {
-        return op;
-    }
-    if (op == "ne") return "!=";
-    if (op == "lt") return "<";
-    if (op == "lte") return "<=";
-    if (op == "gt") return ">";
-    if (op == "gte") return ">=";
-    throw UsageError("Unsupported operator: " + op);
-}
-
-// Parses an optional `where <cond> [(and|or) <cond>]...` starting at args[next]
-// and advances `next` past it. `and` binds tighter than `or`.
-Filter parseWhere(const Args& args, size_t& next, const TableDef& table) {
-    Filter filter;
-    if (next >= args.size() || args[next] != "where") return filter;
-    filter.groups.emplace_back();
-    while (true) {
-        ++next;  // past "where", "and" or "or"
-        if (args.size() - next < 3) {
-            throw UsageError("Invalid WHERE clause. Use: where <col> <op> <value> [and|or ...]");
-        }
-        Condition condition;
-        condition.column = requireColumn(table, args[next]);
-        condition.type = table.columns[condition.column].type;
-        condition.op = parseOperator(args[next + 1]);
-        condition.value = args[next + 2];
-        const bool ordering = condition.op[0] == '<' || condition.op[0] == '>';
-        if (ordering && (condition.value.empty() || !isValidValue(condition.type, condition.value))) {
-            throw std::runtime_error("Cannot compare column " + args[next] + " with: " +
-                                     condition.value);
-        }
-        filter.groups.back().push_back(condition);
-        next += 3;
-        if (next >= args.size() || (args[next] != "and" && args[next] != "or")) return filter;
-        if (args[next] == "or") filter.groups.emplace_back();
-    }
-}
-
-// For update and delete: nothing may follow the WHERE clause, so that a mistyped
-// one can never widen to "all rows".
-Filter parseFilter(const Args& args, size_t from, const TableDef& table) {
-    size_t next = from;
-    const Filter filter = parseWhere(args, next, table);
-    if (next != args.size()) throw UsageError("Unexpected argument: " + args[next]);
-    return filter;
-}
 
 // An empty value means "no value": allowed unless the column is pk or notnull.
 void checkValue(const ColumnDef& col, const std::string& value) {
@@ -430,403 +318,6 @@ void importCsv(const Args& args) {
     std::cout << "Imported " << added.size() << " row(s) into '" << table.name << "'.\n";
 }
 
-void countRows(const Args& args) {
-    if (args.empty()) throw UsageError("count needs a table name");
-    const TableDef table = requireTable(Catalog::load(), args[0]);
-    const Filter filter = parseFilter(args, 1, table);
-    const auto rows = storage::readRows(table.name, table.columns.size());
-    std::cout << std::count_if(rows.begin(), rows.end(),
-                               [&](const Row& row) { return filter.matches(row); })
-              << "\n";
-}
-
-// Display width in code points, so that UTF-8 text lines up.
-size_t width(const std::string& s) {
-    return std::count_if(s.begin(), s.end(), [](unsigned char c) { return (c & 0xC0) != 0x80; });
-}
-
-void printTable(const Row& header, const std::vector<Row>& rows) {
-    std::vector<size_t> widths;
-    for (const auto& h : header) widths.push_back(width(h));
-    for (const auto& row : rows) {
-        for (size_t i = 0; i < row.size(); ++i) widths[i] = std::max(widths[i], width(row[i]));
-    }
-    const auto separator = [&] {
-        for (size_t w : widths) std::cout << '+' << std::string(w + 2, '-');
-        std::cout << "+\n";
-    };
-    const auto line = [&](const Row& row) {
-        for (size_t i = 0; i < row.size(); ++i) {
-            std::cout << "| " << row[i] << std::string(widths[i] - width(row[i]) + 1, ' ');
-        }
-        std::cout << "|\n";
-    };
-    separator();
-    line(header);
-    separator();
-    for (const auto& row : rows) line(row);
-    separator();
-}
-
-size_t parseLimit(const std::string& text) {
-    if (text.empty() || text.size() > 9 || text.find_first_not_of("0123456789") != std::string::npos) {
-        throw UsageError("limit needs a whole number: " + text);
-    }
-    return std::stoul(text);
-}
-
-// A table or join result together with its rows.
-struct Relation {
-    TableDef table;
-    std::vector<Row> rows;
-};
-
-Relation loadRelation(const TableDef& table, bool qualify) {
-    Relation relation{table, storage::readRows(table.name, table.columns.size())};
-    if (qualify) {
-        for (auto& col : relation.table.columns) col.name = table.name + "." + col.name;
-    }
-    return relation;
-}
-
-// The join columns implied by a foreign key, in either direction.
-std::pair<int, int> foreignKeyJoin(const Relation& left, const std::vector<TableDef>& joined,
-                                   const TableDef& right) {
-    std::vector<std::pair<int, int>> matches;
-    for (const auto& table : joined) {
-        for (const auto& col : table.columns) {
-            if (col.hasForeignKey && col.fkTable == right.name) {
-                matches.emplace_back(left.table.columnIndex(table.name + "." + col.name),
-                                     right.columnIndex(col.fkColumn));
-            }
-        }
-        for (size_t i = 0; i < right.columns.size(); ++i) {
-            const ColumnDef& col = right.columns[i];
-            if (col.hasForeignKey && col.fkTable == table.name) {
-                matches.emplace_back(left.table.columnIndex(table.name + "." + col.fkColumn),
-                                     static_cast<int>(i));
-            }
-        }
-    }
-    if (matches.size() != 1 || matches[0].first < 0 || matches[0].second < 0) {
-        throw std::runtime_error((matches.size() > 1 ? "Several foreign keys link to "
-                                                     : "No foreign key links to ") +
-                                 right.name + "; use: join " + right.name + " on <col> = <col>");
-    }
-    return matches[0];
-}
-
-// Hash join. With `keepUnmatched` (left join) the right-hand cells are empty.
-Relation join(const Relation& left, const Relation& right, int leftColumn, int rightColumn,
-              bool keepUnmatched) {
-    const DataType type = left.table.columns[leftColumn].type;
-    if (right.table.columns[rightColumn].type != type) {
-        throw std::runtime_error("Cannot join columns of different types: " +
-                                 left.table.columns[leftColumn].name + " and " +
-                                 right.table.columns[rightColumn].name);
-    }
-    std::unordered_map<std::string, std::vector<const Row*>> index;
-    for (const auto& row : right.rows) {
-        if (!row[rightColumn].empty()) index[canonical(type, row[rightColumn])].push_back(&row);
-    }
-
-    Relation result{left.table, {}};
-    result.table.columns.insert(result.table.columns.end(), right.table.columns.begin(),
-                                right.table.columns.end());
-    const Row none(right.table.columns.size());
-    for (const auto& row : left.rows) {
-        const auto found = row[leftColumn].empty()
-                               ? index.end()
-                               : index.find(canonical(type, row[leftColumn]));
-        const auto emit = [&](const Row& other) {
-            Row combined = row;
-            combined.insert(combined.end(), other.begin(), other.end());
-            result.rows.push_back(std::move(combined));
-        };
-        if (found != index.end()) {
-            for (const Row* other : found->second) emit(*other);
-        } else if (keepUnmatched) {
-            emit(none);
-        }
-    }
-    return result;
-}
-
-// Parses any number of `[left] join <table> [on <col> = <col>]` from args[next].
-Relation parseJoins(const Args& args, size_t& next, const Catalog& catalog, const TableDef& first) {
-    const auto joinAhead = [&] {
-        return next < args.size() &&
-               (args[next] == "join" ||
-                (args[next] == "left" && next + 1 < args.size() && args[next + 1] == "join"));
-    };
-    if (!joinAhead()) return loadRelation(first, false);
-
-    std::vector<TableDef> joined{first};
-    Relation result = loadRelation(first, true);
-    while (joinAhead()) {
-        const bool keepUnmatched = args[next] == "left";
-        next += keepUnmatched ? 2 : 1;
-        if (next >= args.size()) throw UsageError("join needs a table name");
-        const TableDef table = requireTable(catalog, args[next++]);
-        for (const auto& other : joined) {
-            if (other.name == table.name) {
-                throw std::runtime_error("A table can appear only once: " + table.name);
-            }
-        }
-        const Relation right = loadRelation(table, true);
-
-        std::pair<int, int> on;
-        if (next < args.size() && args[next] == "on") {
-            if (args.size() - next < 4 || args[next + 2] != "=") {
-                throw UsageError("Use: join <table> on <col> = <col>");
-            }
-            // The two columns may be written in either order.
-            std::string a = args[next + 1], b = args[next + 3];
-            if (findColumn(right.table, b) < 0) std::swap(a, b);
-            on = {requireColumn(result.table, a), requireColumn(right.table, b)};
-            next += 4;
-        } else {
-            on = foreignKeyJoin(result, joined, table);
-        }
-        result = join(result, right, on.first, on.second, keepUnmatched);
-        joined.push_back(table);
-    }
-    return result;
-}
-
-// One column of an aggregated result: a grouped column or a function over a group.
-struct Item {
-    std::string function;  // empty for a plain column
-    int column = -1;       // -1 for count(*)
-    std::string label;
-};
-
-// Accepts "sum(age)" or "sum:age" (the latter needs no quoting in a shell).
-std::optional<std::pair<std::string, std::string>> parseAggregate(const std::string& text) {
-    std::string function, argument;
-    const size_t open = text.find('(');
-    const size_t colon = text.find(':');
-    if (open != std::string::npos && text.back() == ')') {
-        function = trim(text.substr(0, open));
-        argument = trim(text.substr(open + 1, text.size() - open - 2));
-    } else if (colon != std::string::npos) {
-        function = trim(text.substr(0, colon));
-        argument = trim(text.substr(colon + 1));
-    } else {
-        return std::nullopt;
-    }
-    if (function != "count" && function != "sum" && function != "avg" && function != "min" &&
-        function != "max") {
-        return std::nullopt;
-    }
-    return std::make_pair(function, argument);
-}
-
-Item parseItem(const std::string& text, const TableDef& table) {
-    const auto aggregate = parseAggregate(text);
-    if (!aggregate) {
-        const int column = requireColumn(table, text);
-        return {"", column, table.columns[column].name};
-    }
-    const auto& [function, argument] = *aggregate;
-    const std::string label = function + "(" + argument + ")";
-    if (argument == "*") {
-        if (function != "count") throw UsageError("Only count can take *");
-        return {function, -1, label};
-    }
-    const int column = requireColumn(table, argument);
-    if ((function == "sum" || function == "avg") && table.columns[column].type == DataType::STRING) {
-        throw std::runtime_error(function + " needs a numeric column: " + argument);
-    }
-    return {function, column, label};
-}
-
-std::string formatNumber(double value) {
-    std::ostringstream out;
-    out << std::setprecision(15) << value;
-    return out.str();
-}
-
-DataType resultType(const Item& item, const TableDef& table) {
-    if (item.function == "count") return DataType::INT;
-    if (item.function == "avg") return DataType::FLOAT;
-    return table.columns[item.column].type;
-}
-
-// Empty values are ignored; a function with nothing to work on gives "".
-std::string evaluate(const Item& item, const TableDef& table, const std::vector<const Row*>& rows) {
-    if (item.function.empty()) return (*rows.front())[item.column];
-    if (item.column < 0) return std::to_string(rows.size());
-    const DataType type = table.columns[item.column].type;
-    std::vector<std::string> values;
-    for (const Row* row : rows) {
-        if (!(*row)[item.column].empty()) values.push_back((*row)[item.column]);
-    }
-    if (item.function == "count") return std::to_string(values.size());
-    if (values.empty()) return "";
-    if (item.function == "min" || item.function == "max") {
-        const bool smallest = item.function == "min";
-        return *std::min_element(values.begin(), values.end(), [&](const auto& a, const auto& b) {
-            const int order = compareValues(type, a, b);
-            return smallest ? order < 0 : order > 0;
-        });
-    }
-    if (item.function == "sum" && type == DataType::INT) {
-        long long total = 0;
-        for (const auto& value : values) {
-            const long long next = std::stoll(value);
-            if ((next > 0 && total > std::numeric_limits<long long>::max() - next) ||
-                (next < 0 && total < std::numeric_limits<long long>::min() - next)) {
-                throw std::runtime_error("Integer overflow in " + item.label);
-            }
-            total += next;
-        }
-        return std::to_string(total);
-    }
-    double total = 0;
-    for (const auto& value : values) total += std::stod(value);
-    return formatNumber(item.function == "avg" ? total / static_cast<double>(values.size()) : total);
-}
-
-// Turns filtered rows into one row per group (or a single row without `group by`).
-Relation aggregate(const TableDef& table, const std::vector<Row>& rows,
-                   const std::vector<Item>& items, const std::vector<int>& groupBy) {
-    for (const auto& item : items) {
-        if (item.function.empty() &&
-            std::find(groupBy.begin(), groupBy.end(), item.column) == groupBy.end()) {
-            throw std::runtime_error("Column " + item.label + " must appear in group by");
-        }
-    }
-    std::map<Row, size_t> seen;
-    std::vector<std::vector<const Row*>> groups;  // in order of first appearance
-    for (const auto& row : rows) {
-        Row key;
-        for (int c : groupBy) key.push_back(canonical(table.columns[c].type, row[c]));
-        const auto found = seen.emplace(std::move(key), groups.size());
-        if (found.second) groups.emplace_back();
-        groups[found.first->second].push_back(&row);
-    }
-    if (groups.empty() && groupBy.empty()) groups.emplace_back();
-
-    Relation result;
-    for (const auto& item : items) {
-        ColumnDef col;
-        col.name = item.label;
-        col.type = resultType(item, table);
-        result.table.columns.push_back(col);
-    }
-    for (const auto& group : groups) {
-        Row row;
-        for (const auto& item : items) row.push_back(evaluate(item, table, group));
-        result.rows.push_back(std::move(row));
-    }
-    return result;
-}
-
-// dikhao <table> [[left] join <t> [on a = b]]... [columns a,b] [where ...]
-//        [order by col [asc|desc]] [limit n]
-void selectRows(const Args& args) {
-    if (args.empty()) throw UsageError("dikhao needs a table name");
-    const Catalog catalog = Catalog::load();
-    size_t next = 1;
-    Relation relation = parseJoins(args, next, catalog, requireTable(catalog, args[0]));
-    const TableDef& table = relation.table;
-    const auto take = [&](const char* word) {
-        if (next >= args.size() || args[next] != word) return false;
-        ++next;
-        return true;
-    };
-    const auto value = [&]() -> const std::string& {
-        if (next >= args.size()) throw UsageError("Missing value after " + args[next - 1]);
-        return args[next++];
-    };
-
-    std::vector<std::string> requested;
-    if (take("columns")) {
-        requested = split(value(), ',');
-        if (requested.empty()) throw UsageError("columns needs at least one column name");
-    }
-    const Filter filter = parseWhere(args, next, table);
-    std::vector<int> groupBy;
-    if (take("group")) {
-        if (!take("by")) throw UsageError("Use: group by <col>[,<col>]");
-        for (const auto& name : split(value(), ',')) groupBy.push_back(requireColumn(table, name));
-        if (groupBy.empty()) throw UsageError("group by needs a column");
-    }
-
-    std::vector<Row> matches;
-    for (auto& row : relation.rows) {
-        if (filter.matches(row)) matches.push_back(std::move(row));
-    }
-
-    const bool grouped = !groupBy.empty() ||
-                         std::any_of(requested.begin(), requested.end(), [](const auto& name) {
-                             return parseAggregate(name).has_value();
-                         });
-    Relation source{table, {}};
-    std::vector<int> columns;  // the columns of `source` to print
-    std::vector<Item> items;
-    if (grouped) {
-        for (const auto& name : requested) items.push_back(parseItem(name, table));
-        if (items.empty()) {
-            for (int c : groupBy) items.push_back({"", c, table.columns[c].name});
-            items.push_back({"count", -1, "count(*)"});
-        }
-        source = aggregate(table, matches, items, groupBy);
-        for (size_t i = 0; i < items.size(); ++i) columns.push_back(static_cast<int>(i));
-    } else {
-        for (const auto& name : requested) columns.push_back(requireColumn(table, name));
-        if (columns.empty()) {
-            for (size_t i = 0; i < table.columns.size(); ++i) columns.push_back(static_cast<int>(i));
-        }
-        source.rows = std::move(matches);
-    }
-
-    int orderBy = -1;
-    bool descending = false;
-    if (take("order")) {
-        if (!take("by")) throw UsageError("Use: order by <col> [asc|desc]");
-        const std::string& name = value();
-        if (grouped) {
-            const Item wanted = parseItem(name, table);
-            for (size_t i = 0; i < items.size() && orderBy < 0; ++i) {
-                if (items[i].function == wanted.function && items[i].column == wanted.column) {
-                    orderBy = static_cast<int>(i);
-                }
-            }
-            if (orderBy < 0) {
-                throw std::runtime_error("order by needs one of the selected columns: " + name);
-            }
-        } else {
-            orderBy = requireColumn(table, name);
-        }
-        descending = take("desc");
-        if (!descending) take("asc");
-    }
-    std::optional<size_t> limit;
-    if (take("limit")) limit = parseLimit(value());
-    if (next != args.size()) throw UsageError("Unexpected argument: " + args[next]);
-
-    if (orderBy >= 0) {
-        const DataType type = source.table.columns[orderBy].type;
-        std::stable_sort(source.rows.begin(), source.rows.end(), [&](const Row& a, const Row& b) {
-            const int order = compareValues(type, a[orderBy], b[orderBy]);
-            return descending ? order > 0 : order < 0;
-        });
-    }
-    if (limit && source.rows.size() > *limit) source.rows.resize(*limit);
-
-    Row header;
-    for (int c : columns) header.push_back(source.table.columns[c].name);
-    std::vector<Row> output;
-    for (const auto& row : source.rows) {
-        Row projected;
-        for (int c : columns) projected.push_back(row[c]);
-        output.push_back(std::move(projected));
-    }
-    printTable(header, output);
-}
-
 void listTables(const Args& args) {
     if (!args.empty()) throw UsageError("list_tables takes no arguments");
     std::set<std::string> names;
@@ -927,6 +418,7 @@ void dropTable(const Args& args) {
     storage::removeFile("metadata/" + name + ".meta");  // legacy schema, if any
     storage::removeFile(storage::dataPath(name));
     transaction.commit();
+    if (!storage::isPending(storage::dataPath(name))) indexes::dropAll(name);
     std::cout << "Table '" << name << "' dropped.\n";
 }
 
@@ -944,6 +436,104 @@ void describeTable(const Args& args) {
     printTable({"Column Name", "Type", "Constraints"}, rows);
 }
 
+void renameReferences(Catalog& catalog, const std::string& table, const std::string& from,
+                      const std::string& to) {
+    for (auto& other : catalog.tables()) {
+        for (auto& col : other.columns) {
+            if (col.hasForeignKey && col.fkTable == table && col.fkColumn == from) col.fkColumn = to;
+        }
+    }
+}
+
+// Saves a changed definition, moving a table from the legacy format if needed.
+void saveTable(Catalog& catalog, const TableDef& table) {
+    auto& tables = catalog.tables();
+    const auto found = std::find_if(tables.begin(), tables.end(),
+                                    [&](const TableDef& t) { return t.name == table.name; });
+    if (found != tables.end()) {
+        *found = table;
+    } else {
+        tables.push_back(table);
+        storage::removeFile("metadata/" + table.name + ".meta");
+    }
+    catalog.save();
+}
+
+void addColumn(const Args& args) {
+    if (args.size() != 2) throw UsageError("Use: add_column <table> <col:type[:notnull][:fk=tbl.col]>");
+    const ColumnDef col = parseColumn(args[1]);
+    if (col.isPrimaryKey) {
+        throw std::runtime_error("A primary key can only be set when the table is created");
+    }
+    storage::Transaction transaction;
+    Catalog catalog = Catalog::load();
+    TableDef table = requireTable(catalog, args[0]);
+    if (table.columnIndex(col.name) >= 0) throw std::runtime_error("Column already exists: " + col.name);
+    auto rows = storage::readRows(table.name, table.columns.size());
+    if (col.notNull && !rows.empty()) {
+        throw std::runtime_error("A notnull column cannot be added to a table that has rows");
+    }
+    if (col.hasForeignKey) {
+        const TableDef target = requireTable(catalog, col.fkTable);
+        const int column = target.columnIndex(col.fkColumn);
+        if (column < 0 || target.columns[column].type != col.type) {
+            throw std::runtime_error("Invalid foreign key for column: " + col.name);
+        }
+    }
+    for (auto& row : rows) row.emplace_back();
+    table.columns.push_back(col);
+    storage::writeRows(table.name, rows);
+    saveTable(catalog, table);
+    transaction.commit();
+    std::cout << "Added column '" << col.name << "'.\n";
+}
+
+void renameColumn(const Args& args) {
+    if (args.size() != 3) throw UsageError("Use: rename_column <table> <old> <new>");
+    if (!isIdentifier(args[2])) throw UsageError("Invalid column name: " + args[2]);
+    storage::Transaction transaction;
+    Catalog catalog = Catalog::load();
+    TableDef table = requireTable(catalog, args[0]);
+    const int column = table.columnIndex(args[1]);
+    if (column < 0) throw std::runtime_error("Column not found: " + args[1]);
+    if (table.columnIndex(args[2]) >= 0) throw std::runtime_error("Column already exists: " + args[2]);
+    table.columns[column].name = args[2];
+    saveTable(catalog, table);
+    renameReferences(catalog, table.name, args[1], args[2]);
+    catalog.save();
+    transaction.commit();
+    std::cout << "Renamed '" << args[1] << "' to '" << args[2] << "'.\n";
+}
+
+void dropColumn(const Args& args) {
+    if (args.size() != 2) throw UsageError("Use: drop_column <table> <col>");
+    requireTable(Catalog::load(), args[0]);
+    if (!confirm("Permanently delete column '" + args[1] + "' and its values?")) {
+        std::cout << "Column drop cancelled.\n";
+        return;
+    }
+    storage::Transaction transaction;
+    Catalog catalog = Catalog::load();
+    TableDef table = requireTable(catalog, args[0]);
+    const int column = table.columnIndex(args[1]);
+    if (column < 0) throw std::runtime_error("Column not found: " + args[1]);
+    if (table.columns.size() == 1) throw std::runtime_error("A table needs at least one column");
+    for (const auto& other : catalog.tables()) {
+        for (const auto& col : other.columns) {
+            if (col.hasForeignKey && col.fkTable == table.name && col.fkColumn == args[1]) {
+                throw std::runtime_error("Referenced by " + other.name + "." + col.name);
+            }
+        }
+    }
+    auto rows = storage::readRows(table.name, table.columns.size());
+    for (auto& row : rows) row.erase(row.begin() + column);
+    table.columns.erase(table.columns.begin() + column);
+    storage::writeRows(table.name, rows);
+    saveTable(catalog, table);
+    transaction.commit();
+    std::cout << "Dropped column '" << args[1] << "'.\n";
+}
+
 void dispatch(const std::string& command, const Args& args) {
     if (command == "table_banao") createTable(args);
     else if (command == "insert_karo") insertRow(args);
@@ -954,6 +544,10 @@ void dispatch(const std::string& command, const Args& args) {
     else if (command == "describe_kro") describeTable(args);
     else if (command == "list_tables") listTables(args);
     else if (command == "count") countRows(args);
+    else if (command == "explain") explainQuery(args);
+    else if (command == "add_column") addColumn(args);
+    else if (command == "rename_column") renameColumn(args);
+    else if (command == "drop_column") dropColumn(args);
     else if (command == "export_csv") exportCsv(args);
     else if (command == "import_csv") importCsv(args);
     else if (command == "help" || command == "--help") std::cout << kHelp;
@@ -961,19 +555,39 @@ void dispatch(const std::string& command, const Args& args) {
     else throw UsageError("Unknown command: " + command);
 }
 
+// Rebuilds indexes after a change. The change is already saved, so a failure
+// here is only a warning: queries fall back to reading the whole table.
+void refreshIndexes() {
+    try {
+        storage::Transaction lock;  // no other command may write meanwhile
+        indexes::refresh(Catalog::load());
+    } catch (const std::exception& e) {
+        std::cerr << "Warning: could not update indexes: " << e.what() << "\n";
+    }
+}
+
+bool changesData(const std::string& command) {
+    static const std::set<std::string> commands = {
+        "table_banao", "insert_karo", "update_karo", "delete_karo", "import_csv",
+        "add_column",  "rename_column", "drop_column"};
+    return commands.count(command) > 0;
+}
+
 // Runs one command, reporting errors. Returns its exit code.
-int run(const std::string& command, const Args& args) {
+int run(const std::string& command, const Args& args, bool inTransaction = false) {
     try {
         // Reads lock too, so they never see a half-applied commit. Commands that
         // prompt take the lock themselves, after the answer.
         std::optional<storage::Transaction> reading;
         if ((command == "dikhao" || command == "describe_kro" || command == "list_tables" ||
-             command == "count" || command == "export_csv") &&
+             command == "count" || command == "explain" || command == "export_csv") &&
             storage::exists()) {
             reading.emplace();
         }
         dispatch(command, args);
         if (reading) reading->commit();
+        // Inside `begin`, this happens once, at `commit`.
+        if (changesData(command) && !inTransaction) refreshIndexes();
         return 0;
     } catch (const UsageError& e) {
         std::cerr << "Error: " << e.what() << "\nRun 'cdb help' for usage.\n";
@@ -1014,15 +628,17 @@ int shell() {
                 if (command == "begin") {
                     transaction.emplace();
                 } else {
-                    if (command == "commit") transaction->commit();
+                    const bool saved = command == "commit";
+                    if (saved) transaction->commit();
                     transaction.reset();
+                    if (saved) refreshIndexes();
                 }
                 std::cout << command << " ok\n";
             } catch (const std::exception& e) {
                 std::cerr << "Error: " << e.what() << "\n";
                 status = 1;
             }
-        } else if (run(command, Args(words.begin() + 1, words.end())) != 0) {
+        } else if (run(command, Args(words.begin() + 1, words.end()), transaction.has_value()) != 0) {
             status = 1;
         }
         std::cout << std::flush;

@@ -162,6 +162,14 @@ void release() {
 
 }  // namespace
 
+std::string fullPath(const std::string& path) {
+    return full(path);
+}
+
+bool isPending(const std::string& path) {
+    return pending.count(path) > 0;
+}
+
 void setRoot(const std::string& directory) {
     root = directory;
 }
@@ -277,8 +285,10 @@ std::vector<Row> readRows(const std::string& table, size_t columns) {
         if (trim(line).empty()) continue;
         Row row;
         if (!decodeRow(line, row) || row.size() != columns) {
-            throw std::runtime_error("Malformed row at " + path + ":" + std::to_string(number) +
-                                     " (fix it by hand; nothing was changed)");
+            throw std::runtime_error(
+                "Malformed row at " + path + ":" + std::to_string(number) +
+                " (nothing was changed). Fix that line by hand: a value containing a comma "
+                "must be in double quotes, like \"Doe, Jane\"");
         }
         rows.push_back(std::move(row));
     }

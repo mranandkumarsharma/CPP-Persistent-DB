@@ -36,6 +36,7 @@ public:
     void removeTable(const std::string& name);
     std::optional<TableDef> getTable(const std::string& name) const;
     const std::vector<TableDef>& tables() const { return tables_; }
+    std::vector<TableDef>& tables() { return tables_; }
 
 private:
     std::vector<TableDef> tables_;
