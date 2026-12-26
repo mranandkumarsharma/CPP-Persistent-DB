@@ -1,0 +1,32 @@
+name: CI retry
+
+# Starts CI again when GitHub had no Mac for one of its jobs, which it marks as
+# failed. This only waits, on Linux, where there are always machines.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write # to start a run again
+  contents: read
+
+concurrency:
+  group: ci-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    # Only for main: a pull request's run may come from someone else's copy.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Start again what did not run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: scripts/ci-retry.sh "$RUN_ID"
