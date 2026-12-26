@@ -1,8 +1,10 @@
 """Black-box tests of the cdb executable. Run through ctest, or set CDB_BIN."""
 import os
+import random
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -20,7 +22,7 @@ class CdbTest(unittest.TestCase):
 
     def cdb(self, *args, stdin="", code=0):
         result = subprocess.run([BIN, *args], cwd=self.dir, input=stdin,
-                                capture_output=True, text=True, encoding="utf-8")
+                                capture_output=True, text=True, encoding="utf-8", timeout=20)
         self.assertEqual(result.returncode, code, f"{args}: {result.stdout}{result.stderr}")
         return result.stdout + result.stderr
 
@@ -362,6 +364,38 @@ class CdbTest(unittest.TestCase):
                        "count n where id = 8000\n")
         self.assertEqual(["1", "0"], [l for l in out.splitlines() if l.isdigit()])
 
+    def test_indexes_follow_columns_that_swap_names(self):
+        self.cdb("table_banao", "t", "a:int", "b:int")
+        (self.dir / "t.csv").write_text("a,b\n" + "".join(f"{i},{i + 1000}\n" for i in range(100)))
+        self.cdb("import_csv", "t", "t.csv")
+        self.cdb("shell", stdin="begin\nrename_column t a x\nrename_column t b a\nrename_column t x b\ncommit\n")
+        self.assertEqual("1\n", self.cdb("count", "t", "where", "a", "=", "1005"))
+        self.assertEqual("1\n", self.cdb("count", "t", "where", "b", "=", "5"))
+
+    def test_names_that_differ_only_in_case(self):
+        # Many disks treat t.a.idx and t.A.idx, or T.dat and t.dat, as one file.
+        self.cdb("table_banao", "t", "a:int", "A:int")
+        (self.dir / "t.csv").write_text("a,A\n" + "".join(f"{i},{i + 1000}\n" for i in range(100)))
+        self.cdb("import_csv", "t", "t.csv")
+        self.assertEqual("1\n", self.cdb("count", "t", "where", "a", "=", "5"))
+        self.assertEqual("1\n", self.cdb("count", "t", "where", "A", "=", "1005"))
+        self.cdb("table_banao", "empty", "id:int")
+        self.assertIn("already exists", self.cdb("table_banao", "Empty", "id:int", code=1))
+        self.cdb("table_banao", "Catalog", "id:int", code=2)
+
+    def test_indexes_after_many_quick_changes_of_the_same_size(self):
+        """File times can be too coarse to tell two such changes apart."""
+        self.big()
+        script = "".join(f"update_karo n change group={i} where id = 7\ncount n where group = {i}\n"
+                         for i in range(100, 160))
+        out = self.cdb("shell", stdin=script)
+        self.assertEqual(["1"] * 60, [line for line in out.splitlines() if line.isdigit()])
+
+    def test_dropping_in_a_transaction_removes_the_indexes(self):
+        self.big()
+        self.cdb("shell", stdin="begin\ndrop_kro_table n\nyes\ncommit\n")
+        self.assertEqual([], self.index_files())
+
     def test_parentheses_and_having(self):
         self.shop()
         self.assertEqual([["Alice"], ["Bob"]], self.rows(
@@ -405,6 +439,26 @@ class CdbTest(unittest.TestCase):
         self.assertEqual("2\n", self.cdb("count", "old"))
         self.assertIn("note", self.cdb("describe_kro", "old"))
 
+    def test_an_unstorable_old_name_cannot_damage_the_catalog(self):
+        self.users()
+        (self.dir / "metadata" / "old.meta").write_text(
+            '{"columns":[{"name":"first name","type":"string"}]}')
+        (self.dir / "data" / "old.dat").write_text("Ann\n")
+        self.assertIn("first name", self.cdb("add_column", "old", "age:int", code=1))
+        self.assertEqual("1\n", self.cdb("count", "old"))
+        self.assertEqual("2\n", self.cdb("count", "users"))
+        self.cdb("rename_column", "old", "first name", "first_name")
+        self.cdb("add_column", "old", "age:int")
+        self.assertIn("Ann", self.cdb("dikhao", "old"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_file_permissions_are_kept(self):
+        self.users()
+        path = self.dir / "data" / "users.dat"
+        path.chmod(0o600)
+        self.cdb("insert_karo", "users", "3", "Cy", "1")
+        self.assertEqual(0o600, path.stat().st_mode & 0o777)
+
     def test_transactions(self):
         self.users()
         out = self.cdb("shell", stdin="begin\ninsert_karo users 3 Cy 1\ncount users\n"
@@ -433,6 +487,76 @@ class CdbTest(unittest.TestCase):
             self.cdb("dikhao", "users", code=1)
             self.assertIn("Zed", self.data())
 
+    def test_a_damaged_journal_does_not_block_the_shell(self):
+        self.users()
+        (self.dir / "metadata" / "journal").write_bytes(b"W 3 data/users.dat\nab")
+        out = self.cdb("shell", stdin="count users\ncount users\nlist_tables\n", code=1)
+        self.assertEqual(3, out.count("Damaged journal"))
+
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0, "needs folder permissions")
+    def test_a_commit_that_cannot_finish_says_so_and_finishes_later(self):
+        self.users()
+        script = "begin\ninsert_karo users 3 Cy 1\ntable_banao t id:int\ncommit\nrollback\n"
+        (self.dir / "data").chmod(0o500)
+        try:
+            out = self.cdb("shell", stdin=script, code=1)
+        finally:
+            (self.dir / "data").chmod(0o700)
+        self.assertIn("will finish it", out)
+        self.assertNotIn("rollback ok", out)  # it is too late for that
+        self.assertEqual("3\n", self.cdb("count", "users"))
+        self.assertEqual("t\nusers\n", self.cdb("list_tables"))
+
+    def test_an_unreadable_data_file_is_never_taken_for_an_empty_one(self):
+        self.users()
+        data = self.dir / "data" / "users.dat"
+        data.unlink()
+        data.mkdir()  # opens, but every read fails
+        for command in (["count", "users"], ["dikhao", "users", "where", "id", "=", "1"],
+                        ["insert_karo", "users", "3", "Cy", "1"], ["export_csv", "users", "o.csv"]):
+            self.cdb(*command, code=1)
+        self.assertTrue(data.is_dir())
+        (self.dir / "folder.csv").mkdir()
+        self.assertIn("folder.csv", self.cdb("import_csv", "users", "folder.csv", code=1))
+
+    def test_killed_writes_lose_nothing(self):
+        """Kills writers at random moments: each command must have happened fully or not at all."""
+        self.cdb("table_banao", "a", "id:int:pk", "v:string")
+        self.cdb("table_banao", "b", "id:int:pk", "a:int:fk=a.id")
+        (self.dir / "a.csv").write_text("id,v\n" + "".join(f"{i},{'x' * 200}\n" for i in range(-3000, 0)))
+        self.cdb("import_csv", "a", "a.csv")
+        started = time.monotonic()
+        self.cdb("insert_karo", "a", "0", "first")
+        duration = time.monotonic() - started
+        picker = random.Random(1)
+        done = {0}
+        killed = 0
+        for i in range(1, 41):
+            # Two files in one commit, so that the journal is used.
+            process = subprocess.Popen([BIN, "shell"], cwd=self.dir, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            process.stdin.write(f"begin\ninsert_karo a {i} new\ninsert_karo b {i} {i}\ncommit\n".encode())
+            process.stdin.close()
+            time.sleep(picker.uniform(0, 2 * duration))
+            process.kill()
+            acknowledged = b"commit ok" in process.stdout.read()
+            process.stdout.close()
+            process.wait()
+            killed += not acknowledged
+            rows = {int(line.split(",")[0]) for line in self.table_lines("a") if not line.startswith("-")}
+            children = {int(line.split(",")[0]) for line in self.table_lines("b")}
+            self.assertEqual(rows - {0}, children, f"half a commit after {i}")
+            self.assertLessEqual(done, rows, f"lost rows after {i}")
+            self.assertTrue(i in rows or not acknowledged, f"{i} was acknowledged and lost")
+            self.assertEqual("1\n" if i in rows else "0\n", self.cdb("count", "a", "where", "id", "=", str(i)))
+            done = rows
+        self.assertEqual("3000\n", self.cdb("count", "a", "where", "id", "<", "0"))
+        self.assertGreater(killed, 0)
+
+    def table_lines(self, table):
+        self.cdb("list_tables")  # finishes an interrupted commit
+        return self.data(table).splitlines()
+
     def test_db_option(self):
         self.cdb("--db", "other", "table_banao", "t", "id:int")
         self.cdb("--db", "other", "insert_karo", "t", "1")
@@ -457,6 +581,19 @@ class CdbTest(unittest.TestCase):
         (self.dir / "ok.csv").write_text("\ufeffname,age,id\r\nNew,5,4\r\n", encoding="utf-8")
         self.cdb("import_csv", "users", "ok.csv")
         self.assertIn("4,New,5", self.data())
+
+    def test_export_leaves_other_files_alone(self):
+        self.users()
+        mine = self.dir / "out.csv.tmp"
+        mine.write_text("mine")
+        self.cdb("export_csv", "users", "out.csv", code=1)
+        self.assertEqual("mine", mine.read_text())
+
+    def test_very_small_floats(self):
+        self.cdb("table_banao", "f", "x:float")
+        for value in ("1e-320", "1", "2.5"):
+            self.cdb("insert_karo", "f", value)
+        self.assertEqual([["3.5", "1e-320"]], self.rows("f", "columns", "sum(x),min(x)"))
 
     def test_large_import_with_keys_is_fast(self):
         self.cdb("table_banao", "p", "id:int:pk")

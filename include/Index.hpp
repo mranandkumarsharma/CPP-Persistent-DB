@@ -12,8 +12,8 @@
 namespace indexes {
 
 // Brings every index of every table up to date. Cheap when nothing changed.
+// (Storage removes the indexes of a table just before its data changes.)
 void refresh(const Catalog& catalog);
-void dropAll(const std::string& table);
 
 struct Selection {
     std::vector<storage::Row> rows;  // candidates, in file order

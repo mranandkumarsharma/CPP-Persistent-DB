@@ -55,7 +55,11 @@ struct Entry {
 };
 
 bool indexable(const TableDef& table, int column) {
-    return isIdentifier(table.name) && isIdentifier(table.columns[column].name);
+    const std::string& name = table.columns[column].name;
+    // On many disks t.a.idx and t.A.idx are the same file.
+    const auto same = [&](const ColumnDef& other) { return sameIgnoringCase(other.name, name); };
+    return isIdentifier(table.name) && isIdentifier(name) &&
+           std::count_if(table.columns.begin(), table.columns.end(), same) == 1;
 }
 
 // Writes one index from the (value, row offset) pairs of a column.
@@ -79,7 +83,7 @@ void save(const std::string& path, DataType type, const Stamp& stamp, std::vecto
         content += e.key;
         put(content, e.offset);
     }
-    storage::writeAtomically(storage::fullPath(path), content);
+    storage::writeAtomically(storage::fullPath(path), content, storage::Kind::Index);
 }
 
 // Reads the data file once and writes an index for each of `columns`. A column
@@ -109,6 +113,7 @@ void build(const TableDef& table, const std::vector<int>& columns) {
             else entries[i].push_back({canonical(type, value), start});
         }
     }
+    if (offset < stamp->size) return;  // the disk failed before the end
     for (size_t i = 0; i < columns.size(); ++i) {
         const ColumnDef& col = table.columns[columns[i]];
         if (usable[i]) save(indexPath(table.name, col.name), col.type, *stamp, entries[i]);
@@ -266,10 +271,6 @@ void refresh(const Catalog& catalog) {
         removeExcept(table.name, columns);
         build(table, stale);
     }
-}
-
-void dropAll(const std::string& table) {
-    removeExcept(table, {});
 }
 
 std::optional<Selection> select(const TableDef& table, const Filter& filter) {

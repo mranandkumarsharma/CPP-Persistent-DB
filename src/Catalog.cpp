@@ -129,7 +129,18 @@ Catalog Catalog::load() {
 }
 
 void Catalog::save() const {
-    storage::writeFile(kCatalogPath, serialize(*this));
+    const std::string text = serialize(*this);
+    // Early versions allowed names that this format cannot hold, such as "first name".
+    // Written as they are, they would make every table unreadable.
+    for (const auto& table : tables_) {
+        for (const auto& col : table.columns) {
+            if (col.name.empty() || col.name.find_first_of(" \t\r\n\v\f") != std::string::npos) {
+                throw std::runtime_error("Column '" + col.name + "' of table '" + table.name +
+                                         "' must be renamed first (rename_column): names cannot hold spaces");
+            }
+        }
+    }
+    storage::writeFile(kCatalogPath, text);
 }
 
 bool Catalog::addTable(const TableDef& table) {

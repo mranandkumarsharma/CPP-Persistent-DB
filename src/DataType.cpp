@@ -54,6 +54,18 @@ bool isValidValue(DataType type, const std::string& value) {
     return false;
 }
 
+long long toInt(const std::string& value) {
+    long long number = 0;
+    if (!parseInt(value, number)) throw std::runtime_error("Not a whole number: " + value);
+    return number;
+}
+
+double toDouble(const std::string& value) {
+    double number = 0;
+    if (!parseFloat(value, number)) throw std::runtime_error("Not a number: " + value);
+    return number;
+}
+
 bool valuesEqual(DataType type, const std::string& a, const std::string& b) {
     if (type == DataType::INT) {
         long long x = 0, y = 0;

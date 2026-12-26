@@ -12,6 +12,10 @@ std::string toString(DataType type);
 // True if `value` is a complete, in-range literal of `type`.
 bool isValidValue(DataType type, const std::string& value);
 
+// The number in an int or float value; throws std::runtime_error if there is none.
+long long toInt(const std::string& value);
+double toDouble(const std::string& value);
+
 // Typed equality, so that INT "07" equals "7".
 bool valuesEqual(DataType type, const std::string& a, const std::string& b);
 

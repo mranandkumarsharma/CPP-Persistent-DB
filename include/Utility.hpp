@@ -8,6 +8,8 @@ std::string trim(const std::string& s);
 // Letters, digits and underscores, not starting with a digit, at most 64 chars.
 bool isIdentifier(const std::string& name);
 
+bool sameIgnoringCase(const std::string& a, const std::string& b);
+
 // Weaker check for names already on disk: usable as a file name inside data/.
 bool isSafeName(const std::string& name);
 

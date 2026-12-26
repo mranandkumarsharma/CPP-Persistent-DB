@@ -1,4 +1,5 @@
 #include "Utility.hpp"
+#include <algorithm>
 #include <cctype>
 #include <sstream>
 #include <stdexcept>
@@ -25,6 +26,12 @@ bool isIdentifier(const std::string& name) {
         if (!(std::isalnum(c) || c == '_') || c > 127) return false;
     }
     return true;
+}
+
+bool sameIgnoringCase(const std::string& a, const std::string& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](unsigned char x, unsigned char y) {
+        return std::tolower(x) == std::tolower(y);
+    });
 }
 
 bool isSafeName(const std::string& name) {

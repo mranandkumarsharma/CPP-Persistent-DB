@@ -4,8 +4,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -27,7 +27,6 @@
 #include "Utility.hpp"
 
 namespace storage {
-
 
 namespace {
 
@@ -51,19 +50,71 @@ std::string full(const std::string& path) {
 
 std::optional<std::string> readDisk(const std::string& path) {
     if (!fs::exists(full(path))) return std::nullopt;
-    std::ifstream in(full(path), std::ios::binary);
-    if (!in) throw std::runtime_error("Cannot read " + full(path));
-    std::ostringstream buffer;
-    buffer << in.rdbuf();
-    if (in.bad()) throw std::runtime_error("Error while reading " + full(path));
-    return buffer.str();
+    return readWhole(full(path));
 }
 
-void apply(const std::string& path, const std::optional<std::string>& content) {
+// Sends a written file to the disk. `ordered` only guarantees that it gets there
+// before anything written later, which is enough before a rename and much faster.
+bool flush(int fd, bool ordered) {
+#ifdef _WIN32
+    (void)ordered;
+    return _commit(fd) == 0;
+#else
+  #ifdef __APPLE__
+    // Here fsync alone may leave the data in the drive's own cache.
+    if (fcntl(fd, ordered ? F_BARRIERFSYNC : F_FULLFSYNC) == 0) return true;
+  #else
+    (void)ordered;
+  #endif
+    return fsync(fd) == 0;
+#endif
+}
+
+// Makes renames, new files and removals in a folder survive a power cut.
+void flushDirectory(const fs::path& directory) {
+#ifdef _WIN32
+    (void)directory;
+#else
+    const int fd = open(directory.empty() ? "." : directory.string().c_str(), O_RDONLY);
+    if (fd < 0) return;
+    flush(fd, false);
+    close(fd);
+#endif
+}
+
+void makeDirectories(const fs::path& directory) {
+    if (directory.empty() || fs::is_directory(directory)) return;
+    makeDirectories(directory.parent_path());
+    if (fs::create_directory(directory)) flushDirectory(directory.parent_path());
+}
+
+void removeDurably(const std::string& path) {
+    if (fs::remove(path)) flushDirectory(fs::path(path).parent_path());
+}
+
+// An index describes one version of a data file, and file times can be too coarse
+// to tell two versions apart. So the indexes go before the file changes.
+void removeIndexes(const std::string& path) {
+    const fs::path file = full(path);
+    if (file.extension() != ".dat" || !fs::is_directory(file.parent_path())) return;
+    const std::string prefix = file.stem().string() + ".";
+    std::vector<fs::path> found;
+    for (const auto& entry : fs::directory_iterator(file.parent_path())) {
+        if (entry.path().extension() == ".idx" &&
+            entry.path().filename().string().rfind(prefix, 0) == 0) {
+            found.push_back(entry.path());
+        }
+    }
+    for (const auto& index : found) fs::remove(index);
+}
+
+void applyChange(const std::string& path, const std::optional<std::string>& content) {
+    removeIndexes(path);
     if (content) {
         writeAtomically(full(path), *content);
     } else {
-        fs::remove(full(path));
+        fs::remove(full(path) + ".tmp");  // left behind if a write was killed
+        removeDurably(full(path));
     }
 }
 
@@ -126,14 +177,25 @@ void recover() {
         if (!isDatabasePath(path)) throw damaged();
     }
     if (!complete) throw damaged();
-    for (const auto& [path, content] : changes) apply(path, content);
-    fs::remove(full(kJournal));
+    for (const auto& [path, content] : changes) applyChange(path, content);
+    removeDurably(full(kJournal));
+}
+
+void closeLock() {
+    if (lockFd < 0) return;
+    // Closing the descriptor releases the lock.
+#ifdef _WIN32
+    _close(lockFd);
+#else
+    close(lockFd);
+#endif
+    lockFd = -1;
 }
 
 void acquire() {
     if (lockDepth++ > 0) return;
     try {
-        fs::create_directories(full("metadata"));
+        makeDirectories(full("metadata"));
         const std::string path = full("metadata/.lock");
 #ifdef _WIN32
         lockFd = _open(path.c_str(), _O_CREAT | _O_RDWR, _S_IREAD | _S_IWRITE);
@@ -145,22 +207,31 @@ void acquire() {
         recover();
     } catch (...) {
         --lockDepth;
+        closeLock();  // or the next command in this shell would wait for it for ever
         throw;
     }
 }
 
 void release() {
-    if (--lockDepth > 0 || lockFd < 0) return;
-    // Closing the descriptor releases the lock.
-#ifdef _WIN32
-    _close(lockFd);
-#else
-    close(lockFd);
-#endif
-    lockFd = -1;
+    if (--lockDepth == 0) closeLock();
 }
 
 }  // namespace
+
+std::string readWhole(const std::string& path) {
+    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(std::fopen(path.c_str(), "rb"), &std::fclose);
+    if (!file) throw ioError("Cannot open", path);
+    std::string content;
+    std::vector<char> chunk(1 << 16);
+    size_t count = 0;
+    while ((count = std::fread(chunk.data(), 1, chunk.size(), file.get())) > 0) {
+        content.append(chunk.data(), count);
+    }
+    // Without this check a failing disk would look like a shorter file, and the
+    // next change would write only the part that could be read.
+    if (std::ferror(file.get())) throw ioError("Cannot read", path);
+    return content;
+}
 
 std::string fullPath(const std::string& path) {
     return full(path);
@@ -301,24 +372,27 @@ void writeRows(const std::string& table, const std::vector<Row>& rows) {
     writeFile(dataPath(table), content);
 }
 
-void writeAtomically(const std::string& path, const std::string& content) {
+void writeAtomically(const std::string& path, const std::string& content, Kind kind) {
     const fs::path parent = fs::path(path).parent_path();
-    if (!parent.empty()) fs::create_directories(parent);
+    makeDirectories(parent);
     const std::string temp = path + ".tmp";
 
-    std::FILE* file = std::fopen(temp.c_str(), "wb");
+    std::FILE* file = std::fopen(temp.c_str(), kind == Kind::Export ? "wbx" : "wb");
     if (!file) throw ioError("Cannot create", temp);
-    bool ok = std::fwrite(content.data(), 1, content.size(), file) == content.size() &&
-              std::fflush(file) == 0;
 #ifdef _WIN32
-    ok = ok && _commit(_fileno(file)) == 0;
+    const int fd = _fileno(file);
 #else
-    ok = ok && fsync(fileno(file)) == 0;
+    const int fd = fileno(file);
+    struct stat old;
+    if (stat(path.c_str(), &old) == 0) fchmod(fd, old.st_mode & 07777);  // keep who may read it
 #endif
+    bool ok = std::fwrite(content.data(), 1, content.size(), file) == content.size() &&
+              std::fflush(file) == 0 && flush(fd, true);
     ok = std::fclose(file) == 0 && ok;
 
 #ifdef _WIN32
-    ok = ok && MoveFileExA(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    ok = ok && MoveFileExA(temp.c_str(), path.c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
     ok = ok && std::rename(temp.c_str(), path.c_str()) == 0;
 #endif
@@ -327,14 +401,7 @@ void writeAtomically(const std::string& path, const std::string& content) {
         std::remove(temp.c_str());
         throw error;
     }
-#ifndef _WIN32
-    // Make the rename itself durable.
-    const int directory = open(parent.empty() ? "." : parent.string().c_str(), O_RDONLY);
-    if (directory >= 0) {
-        fsync(directory);
-        close(directory);
-    }
-#endif
+    if (kind != Kind::Index) flushDirectory(parent);  // a lost index is built again
 }
 
 Transaction::Transaction() {
@@ -347,10 +414,22 @@ void Transaction::commit() {
     done_ = true;
     if (!outer_ || pending.empty()) return;
     // A single file is replaced atomically anyway; several need the journal.
-    const bool journal = pending.size() > 1;
-    if (journal) writeAtomically(full(kJournal), encodeJournal());
-    for (const auto& [path, content] : pending) apply(path, content);
-    if (journal) fs::remove(full(kJournal));
+    if (pending.size() == 1) {
+        applyChange(pending.begin()->first, pending.begin()->second);
+        pending.clear();
+        return;
+    }
+    writeAtomically(full(kJournal), encodeJournal());
+    // From here on the change will happen, now or in recover().
+    try {
+        for (const auto& [path, content] : pending) applyChange(path, content);
+        // If the journal came back after a power cut, it would undo later changes.
+        removeDurably(full(kJournal));
+    } catch (const std::exception& e) {
+        pending.clear();
+        throw UnfinishedCommit(std::string(e.what()) + ". The change is safe in " + full(kJournal) +
+                               ", and the next command will finish it");
+    }
     pending.clear();
 }
 

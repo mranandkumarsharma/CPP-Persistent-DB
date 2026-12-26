@@ -3,10 +3,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -183,11 +183,21 @@ ColumnDef parseColumn(const std::string& spec) {
     return col;
 }
 
+std::set<std::string> tableNames(const Catalog& catalog) {
+    std::set<std::string> names;
+    for (const auto& table : catalog.tables()) names.insert(table.name);
+    // Tables from early versions exist only as metadata/<name>.meta.
+    for (const auto& name : storage::listFiles("metadata", ".meta")) {
+        if (name != "catalog") names.insert(name);
+    }
+    return names;
+}
+
 void createTable(const Args& args) {
     if (args.size() < 2) throw UsageError("table_banao needs a table name and at least one column");
     TableDef table;
     table.name = args[0];
-    if (!isIdentifier(table.name) || table.name == "catalog") {
+    if (!isIdentifier(table.name) || sameIgnoringCase(table.name, "catalog")) {
         throw UsageError("Invalid table name: " + table.name);
     }
 
@@ -203,8 +213,11 @@ void createTable(const Args& args) {
 
     storage::Transaction transaction;
     Catalog catalog = Catalog::load();
-    if (catalog.getTable(table.name)) {
-        throw std::runtime_error("Table already exists: " + table.name);
+    // Many disks take "Users" and "users" for the same file.
+    for (const auto& name : tableNames(catalog)) {
+        if (sameIgnoringCase(name, table.name)) {
+            throw std::runtime_error("Table already exists: " + name);
+        }
     }
     for (const auto& col : table.columns) {
         if (!col.hasForeignKey) continue;
@@ -274,15 +287,14 @@ void exportCsv(const Args& args) {
     const auto rows = storage::readRows(table.name, table.columns.size());
     std::string content = storage::encodeRow(header) + '\n';
     for (const auto& row : rows) content += storage::encodeRow(row) + '\n';
-    storage::writeAtomically(args[1], content);
+    storage::writeAtomically(args[1], content, storage::Kind::Export);
     std::cout << "Exported " << rows.size() << " row(s) to " << args[1] << ".\n";
 }
 
 // The first line names the columns, in any order. All rows are added, or none.
 void importCsv(const Args& args) {
     if (args.size() != 2) throw UsageError("Use: import_csv <table> <file>");
-    std::ifstream in(args[1], std::ios::binary);
-    if (!in) throw std::runtime_error("Cannot open " + args[1]);
+    std::istringstream in(storage::readWhole(args[1]));
 
     storage::Transaction transaction;
     const Catalog catalog = Catalog::load();
@@ -320,14 +332,7 @@ void importCsv(const Args& args) {
 
 void listTables(const Args& args) {
     if (!args.empty()) throw UsageError("list_tables takes no arguments");
-    std::set<std::string> names;
-    const Catalog catalog = Catalog::load();
-    for (const auto& table : catalog.tables()) names.insert(table.name);
-    // Tables from early versions exist only as metadata/<name>.meta.
-    for (const auto& name : storage::listFiles("metadata", ".meta")) {
-        if (name != "catalog") names.insert(name);
-    }
-    for (const auto& name : names) std::cout << name << "\n";
+    for (const auto& name : tableNames(Catalog::load())) std::cout << name << "\n";
 }
 
 void updateRows(const Args& args) {
@@ -418,7 +423,6 @@ void dropTable(const Args& args) {
     storage::removeFile("metadata/" + name + ".meta");  // legacy schema, if any
     storage::removeFile(storage::dataPath(name));
     transaction.commit();
-    if (!storage::isPending(storage::dataPath(name))) indexes::dropAll(name);
     std::cout << "Table '" << name << "' dropped.\n";
 }
 
@@ -498,6 +502,8 @@ void renameColumn(const Args& args) {
     if (column < 0) throw std::runtime_error("Column not found: " + args[1]);
     if (table.columnIndex(args[2]) >= 0) throw std::runtime_error("Column already exists: " + args[2]);
     table.columns[column].name = args[2];
+    // Same content, but it makes the indexes, which are named after columns, be built again.
+    storage::writeRows(table.name, storage::readRows(table.name, table.columns.size()));
     saveTable(catalog, table);
     renameReferences(catalog, table.name, args[1], args[2]);
     catalog.save();
@@ -634,6 +640,10 @@ int shell() {
                     if (saved) refreshIndexes();
                 }
                 std::cout << command << " ok\n";
+            } catch (const storage::UnfinishedCommit& e) {
+                transaction.reset();
+                std::cerr << "Error: " << e.what() << "\n";
+                status = 1;
             } catch (const std::exception& e) {
                 std::cerr << "Error: " << e.what() << "\n";
                 status = 1;

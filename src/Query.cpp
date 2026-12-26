@@ -255,7 +255,7 @@ std::string evaluate(const Item& item, const TableDef& table, const std::vector<
     if (item.function == "sum" && type == DataType::INT) {
         long long total = 0;
         for (const auto& value : values) {
-            const long long next = std::stoll(value);
+            const long long next = toInt(value);
             if ((next > 0 && total > std::numeric_limits<long long>::max() - next) ||
                 (next < 0 && total < std::numeric_limits<long long>::min() - next)) {
                 throw std::runtime_error("Integer overflow in " + item.label);
@@ -265,7 +265,7 @@ std::string evaluate(const Item& item, const TableDef& table, const std::vector<
         return std::to_string(total);
     }
     double total = 0;
-    for (const auto& value : values) total += std::stod(value);
+    for (const auto& value : values) total += toDouble(value);
     return formatNumber(item.function == "avg" ? total / static_cast<double>(values.size()) : total);
 }
 

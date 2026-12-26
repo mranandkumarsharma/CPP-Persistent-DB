@@ -1,5 +1,6 @@
 #pragma once
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -34,9 +35,21 @@ bool decodeRow(const std::string& line, Row& row);
 std::vector<Row> readRows(const std::string& table, size_t columns);
 void writeRows(const std::string& table, const std::vector<Row>& rows);
 
-// Write to a temporary file, flush it to disk, then rename over `path`.
-// `path` is used as given (not relative to the root).
-void writeAtomically(const std::string& path, const std::string& content);
+// The paths of these two are used as given (not relative to the root).
+
+// Throws if any part cannot be read.
+std::string readWhole(const std::string& path);
+
+// Index: may be lost in a power cut. Export: fails if the temporary file exists.
+enum class Kind { Database, Index, Export };
+// Writes to a temporary file, flushes it to disk, then renames it over `path`.
+void writeAtomically(const std::string& path, const std::string& content, Kind kind = Kind::Database);
+
+// The commit is in the journal but could not be carried out yet: it can no longer
+// be undone, and the next command finishes it.
+struct UnfinishedCommit : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 // A transaction holds an exclusive inter-process lock on the database. Changes
 // become visible together at commit(); a journal lets an interrupted commit be
