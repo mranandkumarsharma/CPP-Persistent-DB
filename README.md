@@ -1,20 +1,63 @@
-# CDB — Persistent Database in C++
+# CDB: a small persistent database in C++
 
-A small persistent database driven from the command line, with typed columns,
-primary/foreign keys and `=` / `like` filtering.
+A command-line database with typed columns, primary and foreign keys, joins,
+aggregates, automatic indexes and transactions. It keeps its promises when it is
+killed: every command happens completely or not at all.
 
-## Build
-
-Needs CMake 3.14+ and a C++17 compiler (GCC 9+, Clang 9+ or MSVC 2019+).
-
-```bash
-cmake -S . -B build
-cmake --build build
-ctest --test-dir build --output-on-failure   # needs Python 3
+```console
+$ cdb table_banao users id:int:pk name:string:notnull age:int
+Table 'users' created.
+$ cdb table_banao orders id:int:pk user_id:int:fk=users.id item:string
+Table 'orders' created.
+$ cdb insert_karo users 1 Asha 31
+Inserted 1 row into 'users'.
+$ cdb insert_karo orders 10 1 pen
+Inserted 1 row into 'orders'.
+$ cdb insert_karo orders 12 9 pad
+Error: Foreign key violation: 9 not found in users.id
+$ cdb dikhao orders join users columns item,name where age gt 30
++-------------+------------+
+| orders.item | users.name |
++-------------+------------+
+| pen         | Asha       |
++-------------+------------+
 ```
 
-The executable is `build/cdb` (`build\Debug\cdb.exe` with MSVC). With MinGW,
-add `-G "MinGW Makefiles"` to the first command.
+The commands are Hindi: `table_banao` makes a table, `insert_karo` inserts,
+`dikhao` shows, `update_karo` updates and `delete_karo` deletes.
+
+## Run it in one minute
+
+You need CMake 3.14+ and a C++17 compiler (GCC 9+, Clang 9+ or MSVC 2019+).
+
+```bash
+git clone https://github.com/mranandkumarsharma/CPP-Persistent-DB.git
+cd CPP-Persistent-DB
+cmake -S . -B build
+cmake --build build
+./build/cdb shell      # then: table_banao t id:int:pk name:string
+```
+
+With MSVC the program is `build\Debug\cdb.exe`. With MinGW, add
+`-G "MinGW Makefiles"` to the first `cmake` command. Ready-made programs for Linux,
+macOS and Windows are on the [releases page](https://github.com/mranandkumarsharma/CPP-Persistent-DB/releases)
+(they may be older than this page).
+
+## Limits
+
+- **Made for small data.** Every change writes the whole table and its indexes
+  again. On a MacBook, with three columns, one insert takes about 20 ms in a table
+  of 10,000 rows, 0.1 s at 100,000 and 1.2 s at a million. Use `import_csv` for
+  many rows at once: a million take about a second. Finding a row by its index
+  takes 3 ms at any of these sizes.
+- **One writer at a time.** Other commands wait, also those that only read. There is
+  no server and no network access; use a local disk, not a shared network folder.
+- **Not SQL.** No subqueries, no self-joins, no date type, one primary key column, and
+  no line breaks inside values.
+- **No passwords or encryption.** Anyone who can read the folder can read the data.
+- Power cuts are tested by simulation on macOS, and killed processes on Linux, macOS
+  and Windows. A disk that fails is noticed only when it reports an error: there are
+  no checksums, so keep backups (copy `data/` and `metadata/` while nothing runs).
 
 ## Usage
 
@@ -86,13 +129,15 @@ as part of each command that changes data (at `commit` inside a transaction).
 cdb explain count users where age = 30   # shows which index is used
 ```
 
-They speed up `=`, `<`, `<=`, `>` and `>=` in `dikhao` and `count` on one table.
+An index is removed just before its table changes and built again after, so an old
+one is never used, even if `cdb` is killed in between. They speed up `=`, `<`, `<=`, `>` and `>=` in `dikhao` and `count` on one table.
 Each is a sorted file, `data/<table>.<column>.idx`, searched in place, so only
 matching rows are read. Joins, `like`, `!=` and conditions matching most of a
 table still read the whole file. Deleting an index file loses nothing.
 
 The cost is paid when writing: each change rebuilds the table's indexes, and
-each index takes about as much disk space as the data.
+each index takes about as much disk space as the data. Columns of one table whose
+names differ only in case have no index.
 
 ### Grouping and changing tables
 
@@ -127,6 +172,8 @@ checked first, and either all are added or none. Export will not overwrite a fil
 
 - Types are `int` (64-bit), `float` and `string`.
 - Table and column names use letters, digits and `_`, and do not start with a digit.
+  Two tables cannot have names that differ only in case, since many disks would keep
+  them in the same file.
 - `like` is a case-sensitive substring match.
 - An empty value (`""`) means "no value"; `pk` and `notnull` columns reject it.
 - A table can have one primary key column. Foreign keys restrict: a referenced
@@ -140,9 +187,23 @@ checked first, and either all are added or none. Export will not overwrite a fil
 
 `metadata/catalog.meta` holds table definitions and `data/<table>.dat` holds
 rows as CSV. Each command (or transaction) is atomic: files are written to a
-temporary copy and renamed into place, and a journal finishes a commit that was
-interrupted. A lock keeps concurrent commands apart. Primary and foreign keys are
+temporary copy, flushed to the disk and renamed into place. A change to several files
+goes to `metadata/journal` first, and the next command finishes it if it was
+interrupted. A command that reported success survives a power cut. A lock keeps
+concurrent commands apart. Primary and foreign keys are
 checked through in-memory indexes.
+
+## Development
+
+```bash
+cmake -S . -B build -DCDB_WERROR=ON -DCDB_SANITIZE=ON   # address and undefined-behaviour checks
+cmake --build build -j
+ctest --test-dir build --output-on-failure              # needs Python 3
+```
+
+`tests/test_cli.py` drives the program, and also kills it at random moments. On macOS,
+without the sanitizers, `tests/test_crash.py` stops it before every single change to a
+file and also drops what had not reached the disk.
 
 Released under the [MIT License](LICENSE). Bundles [nlohmann/json](https://github.com/nlohmann/json) (MIT), used to read
 tables created by early versions.
