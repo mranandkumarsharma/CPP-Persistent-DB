@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(CDB VERSION 1.1.0 LANGUAGES CXX)
+project(CDB VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -47,6 +47,13 @@ if(BUILD_TESTING)
     if(Python3_FOUND)
         add_test(NAME cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.py)
         set_tests_properties(cli PROPERTIES ENVIRONMENT "CDB_BIN=$<TARGET_FILE:cdb>")
+        if(APPLE AND NOT CDB_SANITIZE)
+            # Stops cdb at every change to a file; the sanitizers do not allow it.
+            add_library(crash_points SHARED tests/crash_points.c)
+            add_test(NAME crash COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_crash.py)
+            set_tests_properties(crash PROPERTIES ENVIRONMENT
+                "CDB_BIN=$<TARGET_FILE:cdb>;CRASH_LIB=$<TARGET_FILE:crash_points>")
+        endif()
     else()
         message(WARNING "Python 3 not found: tests are disabled")
     endif()
